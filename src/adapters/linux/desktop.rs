@@ -6,7 +6,7 @@
 
 use crate::ui::desktop::{Desktop, Frame};
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
-use gpui::{Bounds, Decorations, Window, WindowBounds, WindowKind, point, px, size};
+use gpui::{Bounds, Decorations, Pixels, Size, Window, WindowBounds, WindowKind, point, px, size};
 use std::process::Command;
 
 pub struct LinuxDesktop {
@@ -49,7 +49,18 @@ impl Desktop for LinuxDesktop {
         self.font
     }
 
-    fn opening_bounds(&self, saved: Option<[i32; 4]>, maximized: bool) -> Option<WindowBounds> {
+    fn opening_bounds(
+        &self,
+        saved: Option<[i32; 4]>,
+        maximized: bool,
+        screens: &[Size<Pixels>],
+    ) -> Option<WindowBounds> {
+        // Too tall a window gets cut to an odd size by KDE. The screens are often reported smaller
+        // than they are, as if a scale of 125% were 200%, so they only decide about the first start.
+        let small = |s: &Size<Pixels>| s.width < px(1280.) || s.height < px(1000.);
+        let first_time_on_small =
+            saved.is_none() && !screens.is_empty() && screens.iter().all(small);
+        let maximized = maximized || first_time_on_small;
         let [left, top, right, bottom] = saved.unwrap_or([0, 0, 1256, 930]).map(|v| px(v as f32));
         let bounds = Bounds::new(point(left, top), size(right - left, bottom - top));
         Some(if maximized {

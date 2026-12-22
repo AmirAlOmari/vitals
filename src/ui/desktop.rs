@@ -3,7 +3,7 @@
 //! A port like those in `core::ports`, but it speaks of GPUI windows, so it lives with the UI. The
 //! core never learns that windows exist.
 
-use gpui::{Window, WindowBounds, WindowKind};
+use gpui::{Pixels, Size, Window, WindowBounds, WindowKind};
 
 /// Who draws the main window's title bar and moves the window.
 // No system uses all of them.
@@ -27,7 +27,14 @@ pub trait Desktop {
     /// Font for all text.
     fn font(&self) -> &'static str;
     /// Position and size to open the main window with, where that has to be known beforehand.
-    fn opening_bounds(&self, saved: Option<[i32; 4]>, maximized: bool) -> Option<WindowBounds>;
+    ///
+    /// `screens` are the sizes of all screens.
+    fn opening_bounds(
+        &self,
+        saved: Option<[i32; 4]>,
+        maximized: bool,
+        screens: &[Size<Pixels>],
+    ) -> Option<WindowBounds>;
     /// The kinds of window to try for the compact strip, best first.
     fn strip_kinds(&self) -> Vec<WindowKind>;
 

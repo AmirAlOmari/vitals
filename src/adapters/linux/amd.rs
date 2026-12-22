@@ -102,7 +102,14 @@ fn name(device: &Path) -> String {
             pci_name(&ids, &chip.to_lowercase())
         })
         .unwrap_or_else(|| "Radeon".into());
-    full.trim_start_matches("AMD ").trim_end_matches(" Graphics").into()
+    short(&full).into()
+}
+
+/// "Radeon Vega Series / Radeon Vega Mobile Series" says no more than "Radeon Vega".
+fn short(full: &str) -> &str {
+    let first = full.split(" / ").next().unwrap_or(full);
+    let first = first.trim_start_matches("AMD ");
+    first.trim_end_matches(" Graphics").trim_end_matches(" Series")
 }
 
 /// From lines like `744C,	C8,	AMD Radeon RX 7900 XTX`.
@@ -463,6 +470,9 @@ mod tests {
 
     #[test]
     fn names() {
+        assert_eq!(short("Radeon Vega Series / Radeon Vega Mobile Series"), "Radeon Vega");
+        assert_eq!(short("AMD Radeon RX 7900 XTX"), "Radeon RX 7900 XTX");
+        assert_eq!(short("AMD Radeon 780M Graphics"), "Radeon 780M");
         let ids = "# comment\n1.0.0\n744C,\tC8,\tAMD Radeon RX 7900 XTX\n15BF,\tC1,\tAMD Radeon 780M Graphics\n";
         assert_eq!(marketing_name(ids, "15BF", "C1").unwrap(), "AMD Radeon 780M Graphics");
         assert_eq!(marketing_name(ids, "15BF", "FF"), None);

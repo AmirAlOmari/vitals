@@ -1,7 +1,7 @@
 //! Window handling that GPUI doesn't cover.
 
 use crate::ui::desktop::{Desktop, Frame};
-use gpui::{Window, WindowBounds, WindowKind};
+use gpui::{Pixels, Size, Window, WindowBounds, WindowKind};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -26,7 +26,12 @@ impl Desktop for WindowsDesktop {
     }
 
     /// The window opens hidden and `restore_placement` moves it.
-    fn opening_bounds(&self, _: Option<[i32; 4]>, _: bool) -> Option<WindowBounds> {
+    fn opening_bounds(
+        &self,
+        _: Option<[i32; 4]>,
+        _: bool,
+        _: &[Size<Pixels>],
+    ) -> Option<WindowBounds> {
         None
     }
 

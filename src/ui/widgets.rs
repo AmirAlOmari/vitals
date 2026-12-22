@@ -48,16 +48,18 @@ pub fn headline(value: String, unit: &'static str, aside: String) -> Div {
         .flex()
         .items_end()
         .justify_between()
+        .gap(px(8.))
         .line_height(relative(1.1))
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_end()
                 .gap(px(2.))
                 .child(div().text_size(px(30.)).font_weight(FontWeight::SEMIBOLD).child(value))
                 .child(div().pb(px(3.)).text_size(px(15.)).text_color(rgb(INK2)).child(unit)),
         )
-        .child(div().pb(px(3.)).text_color(rgb(INK2)).child(aside))
+        .child(div().min_w_0().truncate().pb(px(3.)).text_color(rgb(INK2)).child(aside))
 }
 
 pub fn stat(label: &'static str, value: String, unit: &'static str) -> Div {

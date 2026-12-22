@@ -208,10 +208,15 @@ impl Vitals {
 
     fn open_main(&mut self, cx: &mut Context<Self>) {
         let desktop = self.os.desktop.clone();
+        let screens: Vec<_> = cx.displays().iter().map(|d| d.bounds().size).collect();
         let options = WindowOptions {
             // Where it can be hidden, the view moves it to its last position first, then shows it.
             show: !desktop.can_hide(),
-            window_bounds: desktop.opening_bounds(self.settings.window, self.settings.maximized),
+            window_bounds: desktop.opening_bounds(
+                self.settings.window,
+                self.settings.maximized,
+                &screens,
+            ),
             window_min_size: Some(size(px(440.), px(360.))),
             app_id: Some("vitals".into()),
             titlebar: Some(TitlebarOptions {
@@ -792,11 +797,13 @@ impl Vitals {
             .gap_x(px(14.))
             .child(key(BLUE, "Down", rate(t.last(DOWN))))
             .child(key(ORANGE, "Up", rate(t.last(UP))));
-        let links = self
-            .snap
-            .nets
-            .iter()
-            .map(|n| row(n.name.clone(), format!("{} link", bits(n.link_bps))));
+        let links = self.snap.nets.iter().map(|n| {
+            // Linux doesn't know the speed of Wi-Fi.
+            let known = n.link_bps > 0;
+            let link =
+                if known { format!("{} link", bits(n.link_bps)) } else { "connected".into() };
+            row(n.name.clone(), link)
+        });
         let details = div()
             .flex()
             .flex_col()
