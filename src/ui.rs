@@ -1,30 +1,23 @@
 //! The dashboard window.
 
+mod lm_cards;
+mod settings_panel;
+mod widgets;
+
 use crate::chart::{self, Area, Ring};
-use crate::lm::{self, Link, Phase};
+use crate::alerts::{Readings, Watcher};
+use crate::lm;
+use crate::settings::{Settings, Sort};
 use crate::sys::{Proc, Snapshot};
-use crate::Control;
+use crate::tray::{Command, Tray};
+use crate::{Control, win};
 use gpui::prelude::*;
 use gpui::*;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-const PAGE: u32 = 0x0e0f12;
-const CARD: u32 = 0x16181d;
-const EDGE: u32 = 0x24272e;
-const GRID: u32 = 0x23262d;
-const TRACK: u32 = 0x262a32;
-const INK: u32 = 0xeceef2;
-const INK2: u32 = 0x9aa0ab;
-const INK3: u32 = 0x7b818c;
-// Series colours, checked for colour-blind separation and contrast on CARD.
-const BLUE: u32 = 0x3987e5;
-const ORANGE: u32 = 0xd95926;
-// Status colours. Always shown next to words, never alone.
-const GOOD: u32 = 0x0aac23;
-const WARN: u32 = 0xfbb315;
-const CRIT: u32 = 0xdc3c3d;
+use widgets::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ChartId {
@@ -34,14 +27,6 @@ enum ChartId {
     Vram,
     Disk,
     Net,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Sort {
-    Cpu,
-    Mem,
-    Gpu,
-    Vram,
 }
 
 #[derive(Default)]
@@ -67,19 +52,34 @@ pub struct Vitals {
     last_sample: std::time::Instant,
     areas: HashMap<ChartId, Area>,
     hover: Option<(ChartId, usize)>,
-    sort: Sort,
-    pinned: bool,
+    settings: Settings,
+    /// What the settings file holds now.
+    saved: Settings,
+    data_dir: PathBuf,
+    settings_open: bool,
+    /// Whether the window has been visible yet.
+    shown: bool,
+    starts_with_windows: bool,
+    tray: Option<Tray>,
+    watcher: Watcher,
+    started: std::time::Instant,
     focus: FocusHandle,
 }
 
+/// Everything the window needs from start-up.
+pub struct Setup {
+    pub control: Arc<Control>,
+    pub lm: lm::Shared,
+    pub samples: async_channel::Receiver<Snapshot>,
+    pub settings: Settings,
+    pub data_dir: PathBuf,
+    pub tray: Option<(Tray, async_channel::Receiver<Command>)>,
+    pub start_hidden: bool,
+}
+
 impl Vitals {
-    pub fn new(
-        control: Arc<Control>,
-        lm_shared: lm::Shared,
-        rx: async_channel::Receiver<Snapshot>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(setup: Setup, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let rx = setup.samples;
         cx.spawn(async move |this, cx| {
             while let Ok(snap) = rx.recv().await {
                 if this.update(cx, |v, cx| v.on_sample(snap, cx)).is_err() {
@@ -88,11 +88,42 @@ impl Vitals {
             }
         })
         .detach();
+        let (tray, commands) = setup.tray.unzip();
+        if let Some(commands) = commands {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(c) = commands.recv().await {
+                    if this.update_in(cx, |v, window, cx| v.on_command(c, window, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.observe_window_bounds(window, |this, window, _| this.remember_bounds(window)).detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |v, cx| {
+                v.remember_bounds(window);
+                v.on_close(window, cx)
+            })
+            .unwrap_or(true)
+        });
+        if let Some(h) = win::hwnd(window) {
+            crate::tray::set_window_icon(h);
+        }
+        win::restore_placement(window, setup.settings.window);
+        // Without a tray icon there would be no way to bring a hidden window back.
+        if !setup.start_hidden || tray.is_none() {
+            cx.defer_in(window, |this, window, _| this.show(window));
+        }
+        if setup.settings.pinned {
+            win::set_topmost(window, true);
+        }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
-            control,
-            lm_shared,
+            control: setup.control,
+            lm_shared: setup.lm,
             lm: Default::default(),
             snap: Default::default(),
             hist: Default::default(),
@@ -100,8 +131,15 @@ impl Vitals {
             last_sample: std::time::Instant::now(),
             areas: HashMap::new(),
             hover: None,
-            sort: Sort::Cpu,
-            pinned: false,
+            saved: setup.settings.clone(),
+            settings: setup.settings,
+            data_dir: setup.data_dir,
+            settings_open: false,
+            shown: false,
+            starts_with_windows: false,
+            tray,
+            watcher: Watcher::default(),
+            started: std::time::Instant::now(),
             focus,
         }
     }
@@ -125,7 +163,100 @@ impl Vitals {
         self.net_total.1 += up * dt;
         self.snap = s;
         self.lm = self.lm_shared.lock().unwrap().clone();
+        self.check_alerts();
+        self.update_tray();
+        self.save_settings();
         cx.notify();
+    }
+
+    fn check_alerts(&mut self) {
+        let s = &self.snap;
+        let top = s.procs.iter().max_by_key(|p| p.mem);
+        let readings = Readings {
+            commit: s.commit,
+            commit_limit: s.commit_limit,
+            top_memory: top.map(|p| (p.name.clone(), p.mem)).unwrap_or_default(),
+            vram_used: s.gpu.as_ref().map_or(0, |g| g.vram_used),
+            vram_total: s.gpu.as_ref().map_or(0, |g| g.vram_total),
+            spilled: self.lm_usage().shared_gpu,
+            gpu_temp: s.gpu.as_ref().map_or(0, |g| g.temp),
+            volumes: s.volumes.iter().map(|v| (v.letter, v.free, v.total)).collect(),
+        };
+        // Checked even when alerts are off, so turning them on doesn't report old news.
+        let alerts = self.watcher.check(self.started.elapsed().as_secs_f64(), &readings);
+        if let Some(t) = self.tray.as_ref().filter(|_| self.settings.alerts) {
+            alerts.into_iter().for_each(|a| t.notify(a.title, a.body));
+        }
+    }
+
+    fn update_tray(&self) {
+        let Some(t) = &self.tray else { return };
+        let paused = self.control.paused.load(Ordering::Relaxed);
+        let s = &self.snap;
+        let mut tip = format!("CPU {:.0}%  ·  Memory {:.0}%", s.cpu, pct(s.mem_used, s.mem_total));
+        if let Some(g) = &s.gpu {
+            let vram = pct(g.vram_used, g.vram_total);
+            tip += &format!("\nGPU {:.0}%  ·  VRAM {vram:.0}%  ·  {} °C", g.util, g.temp);
+        }
+        t.set_status(if paused { "Vitals (paused)".into() } else { tip }, paused);
+    }
+
+    fn save_settings(&mut self) {
+        if self.settings != self.saved && self.settings.save(&self.data_dir).is_ok() {
+            self.saved = self.settings.clone();
+        }
+    }
+
+    fn remember_bounds(&mut self, window: &Window) {
+        // Nothing is worth remembering until the saved placement has been applied and shown.
+        if !self.shown {
+            return;
+        }
+        if let Some((rect, maximized)) = win::placement(window) {
+            self.settings.window = Some(rect);
+            self.settings.maximized = maximized;
+        }
+    }
+
+    fn show(&mut self, window: &mut Window) {
+        let maximize = !self.shown && self.settings.maximized;
+        self.shown = true;
+        win::reveal(window, maximize);
+    }
+
+    fn on_command(&mut self, c: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match c {
+            Command::Show => self.show(window),
+            Command::Pause => self.toggle_pause(cx),
+            Command::Quit => self.quit(cx),
+        }
+    }
+
+    /// Whether the window may really close. In tray mode it only hides.
+    fn on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.tray.as_ref().filter(|_| self.settings.close_to_tray) else {
+            self.quit(cx);
+            return true;
+        };
+        if !self.settings.tray_hint_shown {
+            self.settings.tray_hint_shown = true;
+            t.notify(
+                "Vitals is still running",
+                "Click its icon next to the clock to open it, or right-click to quit.",
+            );
+        }
+        self.settings_open = false;
+        self.save_settings();
+        win::hide(window);
+        false
+    }
+
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.save_settings();
+        if let Some(t) = self.tray.take() {
+            t.remove();
+        }
+        cx.quit();
     }
 
     fn interval(&self) -> u64 {
@@ -133,6 +264,7 @@ impl Vitals {
     }
 
     fn set_interval(&mut self, ms: u64, cx: &mut Context<Self>) {
+        self.settings.interval_ms = ms;
         self.control.interval_ms.store(ms, Ordering::Relaxed);
         self.control.wake();
         cx.notify();
@@ -142,12 +274,13 @@ impl Vitals {
         self.control.paused.fetch_xor(true, Ordering::Relaxed);
         self.last_sample = std::time::Instant::now();
         self.control.wake();
+        self.update_tray();
         cx.notify();
     }
 
     fn toggle_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.pinned = !self.pinned;
-        set_topmost(window, self.pinned);
+        self.settings.pinned = !self.settings.pinned;
+        win::set_topmost(window, self.settings.pinned);
         cx.notify();
     }
 
@@ -162,12 +295,14 @@ impl Vitals {
             "m" => self.set_sort(Sort::Mem, cx),
             "g" => self.set_sort(Sort::Gpu, cx),
             "v" => self.set_sort(Sort::Vram, cx),
+            "s" => self.toggle_settings(cx),
+            "escape" if self.settings_open => self.toggle_settings(cx),
             _ => {}
         }
     }
 
     fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
-        self.sort = sort;
+        self.settings.sort = sort;
         cx.notify();
     }
 
@@ -251,11 +386,6 @@ impl Vitals {
     fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let wide = window.viewport_size().width > px(700.);
         let paused = self.control.paused.load(Ordering::Relaxed);
-        let speeds = [(500, "0.5s"), (1000, "1s"), (2000, "2s")].map(|(ms, label)| {
-            button(label, self.interval() == ms)
-                .id(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_interval(ms, cx)))
-        });
         let control = |area, glyph: &'static str, hover: u32| {
             div()
                 .w(px(44.))
@@ -303,17 +433,20 @@ impl Vitals {
                     .items_center()
                     .gap(px(4.))
                     .pr(px(8.))
-                    .children(speeds)
-                    .child(div().w(px(6.)))
                     .child(
                         button(if paused { "Resume" } else { "Pause" }, paused)
                             .id("pause")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
                     )
                     .child(
-                        button("On top", self.pinned)
+                        button("On top", self.settings.pinned)
                             .id("pin")
                             .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
+                    )
+                    .child(
+                        button("Settings", self.settings_open)
+                            .id("settings-button")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
                     ),
             )
             .child(control(WindowControlArea::Min, "\u{E921}", 0x2a2e36))
@@ -484,195 +617,9 @@ impl Vitals {
         card("Network", None).child(legend).child(plot).child(details)
     }
 
-    fn lm_studio(&self, cx: &mut Context<Self>) -> Div {
-        let lm = &self.lm;
-        let main = lm.models.iter().find(|m| m.phase != Phase::Idle).or(lm.models.first());
-        let status = match (&lm.link, main.map(|m| &m.phase)) {
-            (Link::Connecting, _) => pill(INK3, "Connecting"),
-            (Link::Offline, _) => pill(INK3, "Offline"),
-            (_, None) => pill(INK3, "No model loaded"),
-            (_, Some(Phase::Idle)) => pill(INK3, "Idle"),
-            (_, Some(Phase::Prompt)) => match lm.live.progress {
-                Some(p) if p > 0.0 => pill(BLUE, format!("Reading prompt {:.0}%", p * 100.0)),
-                _ => pill(BLUE, "Reading prompt"),
-            },
-            (_, Some(Phase::Generating)) => pill(GOOD, "Generating"),
-        };
-        let on = self.control.token_stats.load(Ordering::Relaxed);
-        let toggle = button("Token stats", on).id("token-stats").on_click(cx.listener(
-            |this, _, _, cx| {
-                this.control.token_stats.fetch_xor(true, Ordering::Relaxed);
-                cx.notify();
-            },
-        ));
-        let right = div().flex().items_center().gap(px(8.)).child(status).child(toggle);
-        let card = card("LM Studio", Some(right));
-        if lm.link == Link::Offline {
-            return card.child(empty(
-                "The local server isn't running. Start it in LM Studio under Developer, or run: lms server start",
-            ));
-        }
-        let Some(m) = main else {
-            let (n, size) = lm.library;
-            return card.child(empty(format!("{n} models on disk, using {}.", gb(size))));
-        };
-
-        let unload = m.unload_at.map(|t| {
-            format!("unloads in {}", duration(t.saturating_sub(lm::now_ms()) / 1000))
-        });
-        let mut about: Vec<String> = [&m.params, &m.quant]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect();
-        about.push(gb(m.size));
-        if m.phase == Phase::Idle {
-            about.extend(unload);
-        }
-        if m.queued > 0 {
-            about.push(format!("{} queued", m.queued));
-        }
-        if lm.models.len() > 1 {
-            about.push(format!("+{} more loaded", lm.models.len() - 1));
-        }
-        let title = div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if m.name.is_empty() { m.id.clone() } else { m.name.clone() }),
-            )
-            .child(
-                div().truncate().text_size(px(12.)).text_color(rgb(INK2)).child(about.join("  ·  ")),
-            );
-
-        let last = lm.requests.iter().rev().find(|r| r.model == m.id);
-        let dash = || "–".to_string();
-        let speed = lm.live.tps.or(last.map(|r| r.tps)).map_or_else(dash, |t| format!("{t:.1}"));
-        let read = lm.live.prompt_tps.or(last.map(|r| r.prompt_tps));
-        // One line high: stats that don't fit a narrow window drop off whole, not clipped.
-        let stats = div()
-            .flex()
-            .flex_wrap()
-            .h(px(44.))
-            .flex_none()
-            .overflow_hidden()
-            .gap_x(px(24.))
-            .gap_y(px(8.))
-            .child(stat("Speed", speed, "tok/s"))
-            .child(stat("Prompt speed", read.map_or_else(dash, |t| thousands(t as u64)), "tok/s"))
-            .child(stat(
-                "First token",
-                last.map_or_else(dash, |r| format!("{:.2}", r.prompt_ms / 1000.0)),
-                "s",
-            ))
-            .child(stat("Requests", lm.total_requests.to_string(), ""))
-            .child(stat("Tokens written", thousands(lm.total_tokens), ""));
-
-        let speeds: Vec<f32> = lm.requests.iter().map(|r| r.tps).collect();
-        let best = speeds.iter().copied().fold(0.0, f32::max);
-        let scale = Scale::count(best);
-        let history = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(row("Speed by request".into(), if best > 0.0 { format!("best {best:.0} tok/s") } else { String::new() }))
-            .child(
-                div().flex_1().min_h(px(38.)).py(px(4.)).flex().child(scale.labels()).child(
-                    div().flex_1().min_w_0().child(chart::columns(
-                        speeds,
-                        40,
-                        scale.max,
-                        rgb(BLUE),
-                        rgb(GRID),
-                    )),
-                ),
-            );
-
-        let used = lm.context_used.get(&m.id).copied();
-        let usage = self.lm_usage();
-        let context = used.map_or(format!("{} max", thousands(m.context)), |u| {
-            format!("{} / {}", thousands(u), thousands(m.context))
-        });
-        let fill = used.map_or(0.0, |u| ratio(u, m.context));
-        let resources = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(row("Context".into(), context))
-            .child(meter(fill, if fill > 0.85 { WARN } else { BLUE }))
-            .child(row("VRAM".into(), gb(usage.vram)))
-            .child(row("System RAM".into(), gb(usage.working_set)))
-            .child(row("CPU".into(), format!("{:.0}%", usage.cpu)));
-
-        card.child(title)
-            .child(stats)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .gap(px(24.))
-                    .text_size(px(12.))
-                    .child(history)
-                    .child(resources),
-            )
-            .children(self.lm_note(m, &usage, best, last).map(|(color, text)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(px(12.))
-                    .text_color(rgb(INK2))
-                    .child(dot(color))
-                    .child(div().flex_1().min_w_0().child(text))
-            }))
-    }
-
-    /// The one thing most worth knowing about the model right now.
-    fn lm_note(
-        &self,
-        m: &lm::Model,
-        usage: &Proc,
-        best: f32,
-        last: Option<&lm::Request>,
-    ) -> Option<(u32, String)> {
-        if let Some(e) = &self.lm.stream_error {
-            return Some((WARN, format!("Token stats unavailable: {e}")));
-        }
-        let fill = ratio(self.lm.context_used.get(&m.id).copied().unwrap_or(0), m.context);
-        if fill > 0.85 {
-            return Some((WARN, format!("Context is {:.0}% full.", fill * 100.0)));
-        }
-        // Windows moves GPU allocations here when VRAM runs out.
-        if usage.shared_gpu > 512 * 1024 * 1024 {
-            return Some((
-                WARN,
-                format!(
-                    "{} of LM Studio's GPU memory is in system RAM instead of VRAM, which is slower.",
-                    gb(usage.shared_gpu)
-                ),
-            ));
-        }
-        if let Some(r) = last.filter(|r| r.tps > 0.0 && r.tps < best * 0.5) {
-            return Some((
-                WARN,
-                format!("The last reply ran at {:.0} tok/s; the best so far is {best:.0}.", r.tps),
-            ));
-        }
-        (!self.lm.engine.is_empty()).then(|| (INK3, format!("Engine: {}", self.lm.engine)))
-    }
-
     fn processes(&self, cx: &mut Context<Self>) -> Div {
         let mut procs: Vec<&Proc> = self.snap.procs.iter().collect();
-        let value = |p: &Proc| match self.sort {
+        let value = |p: &Proc| match self.settings.sort {
             Sort::Cpu => p.cpu as f64,
             Sort::Mem => p.mem as f64,
             Sort::Gpu => p.gpu as f64,
@@ -680,7 +627,7 @@ impl Vitals {
         };
         procs.sort_by(|a, b| value(b).total_cmp(&value(a)).then(b.mem.cmp(&a.mem)));
         let head = |label: &'static str, sort: Sort| {
-            let on = self.sort == sort;
+            let on = self.settings.sort == sort;
             cell()
                 .id(label)
                 .cursor_pointer()
@@ -718,45 +665,6 @@ impl Vitals {
         card("Processes", None).child(header).child(
             div()
                 .id("process-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(rows),
-        )
-    }
-
-    fn requests(&self) -> Div {
-        let card = card("LM Studio requests", None);
-        if self.lm.requests.is_empty() {
-            let on = self.control.token_stats.load(Ordering::Relaxed);
-            return card.child(empty(if on {
-                "Each request shows up here once a model answers it."
-            } else {
-                "Token stats are off."
-            }));
-        }
-        let header = table_row()
-            .text_color(rgb(INK3))
-            .child(name_cell().child("Model"))
-            .child(cell().child("When"))
-            .child(cell().child("Prompt tok"))
-            .child(cell().child("Reply tok"))
-            .child(cell().child("First token"))
-            .child(cell().child("tok/s"));
-        let rows = self.lm.requests.iter().rev().map(|r| {
-            table_row()
-                .child(name_cell().truncate().child(r.model.clone()))
-                .child(cell().text_color(rgb(INK2)).child(ago(r.at.elapsed().as_secs())))
-                .child(cell().child(thousands(r.prompt_tokens)))
-                .child(cell().child(thousands(r.tokens)))
-                .child(cell().child(format!("{:.2} s", r.prompt_ms / 1000.0)))
-                .child(cell().child(format!("{:.1}", r.tps)))
-        });
-        card.child(header).child(
-            div()
-                .id("request-list")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -803,6 +711,7 @@ impl Render for Vitals {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(PAGE))
@@ -826,329 +735,6 @@ impl Render for Vitals {
                     .child(middle)
                     .child(bottom),
             )
-    }
-}
-
-// ---- small building blocks ----
-
-fn card(title: &'static str, right: Option<Div>) -> Div {
-    div()
-        .min_w_0()
-        .p(px(14.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .overflow_hidden()
-        .rounded(px(10.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(rgb(EDGE))
-        .child(
-            div()
-                .h(px(22.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().text_color(rgb(INK2)).font_weight(FontWeight::MEDIUM).child(title))
-                .children(right),
-        )
-}
-
-fn headline(value: String, unit: &'static str, aside: String) -> Div {
-    div()
-        .flex()
-        .items_end()
-        .justify_between()
-        .line_height(relative(1.1))
-        .child(
-            div()
-                .flex()
-                .items_end()
-                .gap(px(2.))
-                .child(div().text_size(px(30.)).font_weight(FontWeight::SEMIBOLD).child(value))
-                .child(div().pb(px(3.)).text_size(px(15.)).text_color(rgb(INK2)).child(unit)),
-        )
-        .child(div().pb(px(3.)).text_color(rgb(INK2)).child(aside))
-}
-
-fn stat(label: &'static str, value: String, unit: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .child(div().text_size(px(12.)).text_color(rgb(INK3)).child(label))
-        .child(
-            div()
-                .flex()
-                .items_end()
-                .gap(px(4.))
-                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(value))
-                .child(div().pb(px(3.)).text_size(px(12.)).text_color(rgb(INK2)).child(unit)),
-        )
-}
-
-fn facts<const N: usize>(items: [(&'static str, String); N]) -> Div {
-    div().flex().flex_wrap().gap_x(px(14.)).text_size(px(12.)).children(items.map(|(k, v)| {
-        div().flex().gap(px(5.)).child(div().text_color(rgb(INK3)).child(k)).child(v)
-    }))
-}
-
-fn row(label: String, value: String) -> Div {
-    div()
-        .flex()
-        .justify_between()
-        .gap(px(8.))
-        .child(div().text_color(rgb(INK3)).truncate().child(label))
-        .child(div().flex_none().child(value))
-}
-
-fn key(color: u32, label: &'static str, value: String) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child(dot(color))
-        .child(div().text_color(rgb(INK2)).child(label))
-        .child(value)
-}
-
-fn dot(color: u32) -> Div {
-    div().size(px(8.)).flex_none().rounded_full().bg(rgb(color))
-}
-
-fn pill(color: u32, label: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .px(px(8.))
-        .py(px(1.))
-        .rounded(px(9.))
-        .bg(rgb(TRACK))
-        .text_size(px(12.))
-        .child(dot(color))
-        .child(label.into())
-}
-
-fn meter(fraction: f32, color: u32) -> Div {
-    div().h(px(5.)).w_full().rounded(px(3.)).bg(rgb(TRACK)).child(
-        div().h_full().rounded(px(3.)).bg(rgb(color)).w(relative(fraction.clamp(0.0, 1.0))),
-    )
-}
-
-fn button(label: &'static str, on: bool) -> Div {
-    div()
-        .px(px(9.))
-        .py(px(3.))
-        .rounded(px(6.))
-        .text_size(px(12.))
-        .cursor_pointer()
-        .text_color(rgb(if on { INK } else { INK2 }))
-        .when(on, |d| d.bg(rgb(0x2b2f38)))
-        .hover(|s| s.bg(rgb(0x2b2f38)).text_color(rgb(INK)))
-        .child(label)
-}
-
-fn empty(text: impl Into<SharedString>) -> Div {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_center()
-        .text_color(rgb(INK3))
-        .child(text.into())
-}
-
-/// A chart's vertical scale, from 0 to a round top value.
-struct Scale {
-    max: f32,
-    /// Top, middle and bottom labels.
-    ticks: [String; 3],
-    /// Fixed, so the plot doesn't shift sideways when the scale changes.
-    width: Pixels,
-}
-
-impl Scale {
-    fn percent() -> Self {
-        Self { max: 100.0, ticks: ["100%", "50%", "0%"].map(String::from), width: px(34.) }
-    }
-
-    /// Bytes per second, with all labels in the same unit.
-    fn rate(v: f32, floor: f32) -> Self {
-        let v = v.max(floor);
-        let (unit, name) = [(1024.0, "KB/s"), (1048576.0, "MB/s"), (1073741824.0, "GB/s")]
-            .into_iter()
-            .find(|(unit, _)| v / unit <= 1000.0)
-            .unwrap_or((1073741824.0, "GB/s"));
-        let top = round_top(v / unit);
-        let ticks = [format!("{} {name}", tick(top)), format!("{} {name}", tick(top / 2.0)), "0".into()];
-        Self { max: top * unit, ticks, width: px(60.) }
-    }
-
-    fn count(v: f32) -> Self {
-        let max = round_top(v.max(1.0));
-        Self { max, ticks: [tick(max), tick(max / 2.0), "0".into()], width: px(30.) }
-    }
-
-    /// The labels, each centred on its grid line.
-    fn labels(&self) -> Div {
-        div().w(self.width).flex_none().relative().child(
-            div()
-                .absolute()
-                .top(px(-6.))
-                .bottom(px(-6.))
-                .right(px(7.))
-                .flex()
-                .flex_col()
-                .items_end()
-                .justify_between()
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(rgb(INK2))
-                .children(self.ticks.clone().map(|t| div().whitespace_nowrap().child(t))),
-        )
-    }
-}
-
-fn table_row() -> Div {
-    div().h(px(24.)).flex_none().flex().items_center().text_size(px(12.))
-}
-
-fn name_cell() -> Div {
-    div().flex_1().min_w_0()
-}
-
-fn cell() -> Div {
-    div().w(px(76.)).flex_none().flex().justify_end()
-}
-
-fn set_topmost(window: &Window, on: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
-    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    let _ = unsafe { SetWindowPos(HWND(h.hwnd.get() as *mut _), Some(after), 0, 0, 0, 0, flags) };
-}
-
-// ---- formatting ----
-
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-
-fn ratio(a: u64, b: u64) -> f32 {
-    if b == 0 { 0.0 } else { (a as f64 / b as f64) as f32 }
-}
-
-fn pct(a: u64, b: u64) -> f32 {
-    ratio(a, b) * 100.0
-}
-
-fn percent(v: f32) -> String {
-    format!("{v:.0}%")
-}
-
-fn gb_n(b: u64) -> String {
-    format!("{:.1}", b as f64 / GIB)
-}
-
-fn gb(b: u64) -> String {
-    format!("{} GB", gb_n(b))
-}
-
-fn bytes(b: f64) -> String {
-    match b {
-        b if b >= GIB => format!("{:.1} GB", b / GIB),
-        b if b >= 1048576.0 => format!("{:.0} MB", b / 1048576.0),
-        b => format!("{:.0} KB", b / 1024.0),
-    }
-}
-
-fn rate(b: f32) -> String {
-    let b = b as f64;
-    match b {
-        b if b >= GIB => format!("{:.2} GB/s", b / GIB),
-        b if b >= 1048576.0 => format!("{:.1} MB/s", b / 1048576.0),
-        b => format!("{:.0} KB/s", b / 1024.0),
-    }
-}
-
-fn bits(bps: u64) -> String {
-    match bps as f64 {
-        b if b >= 1e9 => format!("{} Gbps", b / 1e9),
-        b => format!("{:.0} Mbps", b / 1e6),
-    }
-}
-
-/// A round number at or just above `v` whose half is round too.
-fn round_top(v: f32) -> f32 {
-    let p = 10f32.powi(v.log10().floor() as i32);
-    [1.0, 2.0, 4.0, 6.0, 8.0].into_iter().map(|m| m * p).find(|t| *t >= v).unwrap_or(10.0 * p)
-}
-
-fn tick(v: f32) -> String {
-    let s = format!("{v:.1}");
-    s.strip_suffix(".0").map(String::from).unwrap_or(s)
-}
-
-fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn duration(s: u64) -> String {
-    match s {
-        s if s >= 86400 => format!("{}d {}h", s / 86400, s / 3600 % 24),
-        s if s >= 3600 => format!("{}h {}m", s / 3600, s / 60 % 60),
-        s if s >= 60 => format!("{}m", s / 60),
-        s => format!("{s}s"),
-    }
-}
-
-fn ago(s: u64) -> String {
-    if s < 5 { "now".into() } else { format!("{} ago", duration(s)) }
-}
-
-#[cfg(test)]
-mod tests {
-    // Not `super::*`: that would pull in GPUI's own `test` macro.
-    use super::{Scale, bits, duration, pct, rate, thousands};
-
-    #[test]
-    fn formats() {
-        assert_eq!(thousands(1234567), "1,234,567");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(duration(90061), "1d 1h");
-        assert_eq!(bits(2_500_000_000), "2.5 Gbps");
-        assert_eq!(rate(3.2e6), "3.1 MB/s");
-        assert_eq!(pct(1, 0), 0.0);
-    }
-
-    #[test]
-    fn scales() {
-        const MB: f32 = 1048576.0;
-        let rate = |v| Scale::rate(v, 102400.0);
-        assert_eq!(rate(0.0).ticks, ["100 KB/s", "50 KB/s", "0"]);
-        assert_eq!(rate(1010.0 * 1024.0).ticks, ["1 MB/s", "0.5 MB/s", "0"]);
-        assert_eq!(rate(3.2 * MB).ticks, ["4 MB/s", "2 MB/s", "0"]);
-        assert_eq!(rate(1020.0 * MB).ticks, ["1 GB/s", "0.5 GB/s", "0"]);
-        assert_eq!(Scale::count(0.0).ticks, ["1", "0.5", "0"]);
-        assert_eq!(Scale::count(69.0).ticks, ["80", "40", "0"]);
-        // Nothing may be drawn above the top label.
-        for i in 0..4000 {
-            let v = 1.013f32.powi(i % 2000) * 100.0;
-            if v < 1e12 {
-                assert!(rate(v).max >= v * 0.99999, "{v}");
-            }
-        }
+            .when(self.settings_open, |d| d.child(self.settings_panel(cx)))
     }
 }

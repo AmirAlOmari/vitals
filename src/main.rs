@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts;
 mod chart;
 mod lm;
 mod pdh;
+mod settings;
 mod sys;
+mod tray;
 mod ui;
+mod win;
 
 use gpui::*;
 use std::sync::Arc;
@@ -32,10 +36,18 @@ fn main() {
     if std::env::args().any(|a| a == "--dump") {
         return dump();
     }
+    let data_dir = settings::data_dir();
+    let name = tray::instance_name(&data_dir);
+    if !win::claim(&name) {
+        return tray::show_existing(&name);
+    }
+    let start_hidden = std::env::args().any(|a| a == "--tray");
+    let settings = settings::Settings::load(&data_dir);
+    win::refresh_startup_entry();
     let control = Arc::new(Control {
-        interval_ms: AtomicU64::new(1000),
+        interval_ms: AtomicU64::new(settings.interval_ms),
         paused: AtomicBool::new(false),
-        token_stats: Arc::new(AtomicBool::new(true)),
+        token_stats: Arc::new(AtomicBool::new(settings.token_stats)),
         sampler: Default::default(),
     });
     let lm = lm::start(control.token_stats.clone());
@@ -48,9 +60,10 @@ fn main() {
     let _ = control.sampler.set(thread.thread().clone());
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1240.), px(860.)), cx);
+        let tray = tray::Tray::start(name);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // The view moves it to its last position first, then shows it.
+            show: false,
             window_min_size: Some(size(px(420.), px(360.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Vitals".into()),
@@ -60,12 +73,11 @@ fn main() {
             ..Default::default()
         };
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let window = cx.open_window(options, |window, cx| {
-            cx.new(|cx| ui::Vitals::new(control, lm, rx, window, cx))
-        });
-        cx.spawn(async move |cx| {
+        let setup = ui::Setup { control, lm, samples: rx, settings, data_dir, tray, start_hidden };
+        let window =
+            cx.open_window(options, |window, cx| cx.new(|cx| ui::Vitals::new(setup, window, cx)));
+        cx.spawn(async move |_| {
             window.await.expect("open window");
-            cx.update(|cx| cx.activate(true));
         })
         .detach();
     });
