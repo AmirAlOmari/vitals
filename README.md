@@ -3,39 +3,100 @@
 A native Windows monitor for CPU, memory, disk, network, GPU, VRAM and LM Studio, built with Rust and
 [GPUI](https://gpui.rs).
 
-Run `dist\vitals.exe`. It needs no install and no admin rights.
+![Vitals showing the last 24 hours, with the busiest programs at a chosen moment](screenshot.png)
+
+There is no installer. [Build it](#build), then run `vitals.exe`. It doesn't need admin rights.
+
+## What it does
+
+- **Live charts and a week of history.** Switch between Live, 1h, 24h and 7d at the top. On the longer
+  ranges the line is the average and the shaded area reaches up to the peaks.
+- **What caused this spike?** Click any point on a chart to see which programs were busiest then.
+- **Alerts** as Windows notifications, each with its own switch and limit.
+- **LM Studio**: speed, context use, a comparison of your models, reply speed by prompt length, and
+  buttons to load and unload models.
+- **Compact strip**: the main numbers in a small window that stays on top.
+- **Inside WSL**: click `vmmemWSL` in the process list to see the Linux programs and the file cache.
+- **Tray icon**: closing the window keeps Vitals running. Right-click the icon to quit.
 
 ## Controls
 
 | Key | Action |
 |---|---|
+| `L` `H` `D` `W` | Show live readings, the last hour, day or week |
 | `1` `2` `3` | Update every 0.5, 1 or 2 seconds |
 | `Space` | Pause or resume |
 | `T` | Keep the window on top |
+| `K` | Swap to the compact strip |
+| `S` | Settings |
 | `C` `M` `G` `V` | Sort processes by CPU, memory, GPU or VRAM |
+| `Esc` | Close the settings, or go back to live processes |
 
-Hover a chart to read past values. The layout goes from four columns to two to one as the window narrows.
-`vitals.exe --dump | more` prints one reading as text.
+Hover a chart to read its values. The layout goes from four columns to two to one as the window narrows.
+`vitals.exe --dump | more` prints one reading as text, and `--tray` starts without a window.
+
+## Alerts
+
+Change these under **Settings**. A limit has to be passed for several seconds before it alerts, and the
+same alert stays quiet for 30 minutes.
+
+| Alert | Limit at first |
+|---|---|
+| Reserved memory (what programs asked for, including the page file) | 95% |
+| A model that spills out of VRAM into system RAM | 1 GB |
+| GPU temperature | 85 °C |
+| Free drive space | 20 GB |
+| RAM, CPU for a minute, VRAM | Off |
+
+A drive smaller than the space limit alerts at 10% free instead.
 
 ## LM Studio
 
 Vitals connects to LM Studio's local server on port 1234. Set `VITALS_LMS_PORT` to use another port.
 
-- **Loaded models and their state** come from the local server.
-- **Token speeds, context use and request history** come from `lms log stream --source runtime`, which
-  Vitals runs in the background while a model is loaded. That helper uses about 210 MB of RAM. Click
+- **Token speeds, context use and requests** come from `lms log stream --source runtime`, which Vitals
+  runs in the background while a model is loaded. That helper uses about 210 MB of RAM. Click
   **Token stats** to turn it off.
 - With that source, the `lms` tool leaves out prompt and reply text, so Vitals never receives it.
-  Nothing is saved to disk or sent off this computer.
-- History starts when Vitals opens. **First token** is the time spent reading the prompt.
-  **Prompt tok** counts only tokens that were not already cached.
+- Requests are only recorded while Vitals runs. **First token** is the time spent reading the prompt.
+  **Prompt tok** counts only tokens that were not already cached, while the speed chart uses the whole
+  prompt length.
+- Speeds in the model comparison are medians.
+
+## What is stored
+
+Everything stays on this computer, in `%LOCALAPPDATA%\Vitals`. Delete the folder to start afresh. Set
+`VITALS_DATA_DIR` to use another one.
+
+| File | Contents |
+|---|---|
+| `settings.json` | Your settings |
+| `history\` | A week of readings, about 10 MB, with the names of the busiest programs |
+| `requests.jsonl` | Model names, token counts and speeds of the last few thousand requests. Never any text |
+
+**Start with Windows** adds a `Vitals` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
 ## Good to know
 
 - GPU and VRAM totals need an NVIDIA card, and only the first card is shown.
 - CPU temperature is missing because Windows only exposes it through a kernel driver.
 - Network counts physical adapters only, since VPN and virtual traffic passes through them as well.
+  Windows doesn't say which program used the network.
 - Processes with the same name are added together. Memory is the private working set, as in Task Manager.
+- The WSL breakdown runs a small command in each running distribution while it is open, which keeps WSL
+  awake.
+
+## How the code is organised
+
+| Folder | Contents |
+|---|---|
+| `src/core` | Readings, history, alert rules and comparisons. `ports.rs` lists what it needs from outside |
+| `src/adapters` | Windows, NVIDIA, LM Studio and files, each fitting one of those ports |
+| `src/ui` | The GPUI windows |
+| `src/main.rs` | Connects them |
+
+Dependencies only point inwards, towards the core. Where speed mattered more than that model, a comment
+starting with `PERF` says why.
 
 ## Build
 
