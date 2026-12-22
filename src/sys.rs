@@ -86,6 +86,8 @@ pub struct Proc {
     pub working_set: u64,
     /// GPU allocations that live in system RAM.
     pub shared_gpu: u64,
+    /// Bytes read and written per second. Mostly files, but Windows counts other transfers too.
+    pub io: f32,
 }
 
 #[repr(C)]
@@ -112,10 +114,17 @@ struct RawProcess {
     _page_faults: u32,
     _peak_ws: usize,
     ws: usize,
+    _quotas: [usize; 7],
+    _ops: [i64; 3],
+    read: i64,
+    written: i64,
+    _other: i64,
 }
 
 const _: () = assert!(std::mem::offset_of!(RawProcess, pid) == 0x50);
 const _: () = assert!(std::mem::offset_of!(RawProcess, ws) == 0x90);
+const _: () = assert!(std::mem::offset_of!(RawProcess, read) == 0xE8);
+const _: () = assert!(std::mem::size_of::<RawProcess>() == 0x100);
 
 #[derive(Default, Clone, Copy)]
 struct GpuUse {
@@ -143,7 +152,8 @@ pub struct Sampler {
 
     nvml: Option<Nvml>,
     proc_buf: Vec<u64>,
-    proc_times: HashMap<(usize, i64), i64>,
+    /// CPU time and bytes transferred per process at the last reading.
+    proc_times: HashMap<(usize, i64), (i64, i64)>,
     net_prev: HashMap<u32, (u64, u64)>,
     volumes: Vec<Volume>,
     last: Instant,
@@ -344,10 +354,10 @@ impl Sampler {
                     };
                     String::from_utf16_lossy(w)
                 };
-                let total = p.user + p.kernel;
+                let total = (p.user + p.kernel, p.read.saturating_add(p.written));
                 // A process missing from the last reading started since then, so all of its time
                 // counts. On the very first reading there is nothing to compare against.
-                let unseen = if self.proc_times.is_empty() { total } else { 0 };
+                let unseen = if self.proc_times.is_empty() { total } else { (0, 0) };
                 let prev = self.proc_times.get(&(p.pid, p.created)).copied().unwrap_or(unseen);
                 times.insert((p.pid, p.created), total);
                 let g = self.gpu_use.get(&p.pid).copied().unwrap_or_default();
@@ -357,7 +367,8 @@ impl Sampler {
                 }
                 let e = groups.get_mut(short).unwrap();
                 e.count += 1;
-                e.cpu += ((total - prev).max(0) as f64 * scale) as f32;
+                e.cpu += ((total.0 - prev.0).max(0) as f64 * scale) as f32;
+                e.io += ((total.1 - prev.1).max(0) as f64 / dt) as f32;
                 e.mem += p.private_ws.max(0) as u64;
                 e.working_set += p.ws as u64;
                 e.vram += g.dedicated;

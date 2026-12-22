@@ -2,9 +2,10 @@
 
 mod lm_cards;
 mod settings_panel;
+mod timeline;
 mod widgets;
 
-use crate::chart::{self, Area, Ring};
+use crate::chart::Area;
 use crate::alerts::{Readings, Watcher};
 use crate::lm;
 use crate::settings::{Settings, Sort};
@@ -17,6 +18,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use timeline::*;
 use widgets::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,24 +31,13 @@ enum ChartId {
     Net,
 }
 
-#[derive(Default)]
-struct History {
-    cpu: Ring,
-    mem: Ring,
-    gpu: Ring,
-    vram: Ring,
-    read: Ring,
-    write: Ring,
-    down: Ring,
-    up: Ring,
-}
-
 pub struct Vitals {
     control: Arc<Control>,
     lm_shared: lm::Shared,
     lm: lm::State,
     snap: Snapshot,
-    hist: History,
+    time: Timeline,
+    detail: Option<Detail>,
     /// Bytes received and sent since the window opened.
     net_total: (f64, f64),
     last_sample: std::time::Instant,
@@ -126,7 +117,8 @@ impl Vitals {
             lm_shared: setup.lm,
             lm: Default::default(),
             snap: Default::default(),
-            hist: Default::default(),
+            time: Timeline::new(setup.data_dir.join("history")),
+            detail: None,
             net_total: (0.0, 0.0),
             last_sample: std::time::Instant::now(),
             areas: HashMap::new(),
@@ -147,18 +139,8 @@ impl Vitals {
     fn on_sample(&mut self, s: Snapshot, cx: &mut Context<Self>) {
         let dt = self.last_sample.elapsed().as_secs_f64();
         self.last_sample = std::time::Instant::now();
-        let h = &mut self.hist;
-        h.cpu.push(s.cpu);
-        h.mem.push(pct(s.mem_used, s.mem_total));
-        if let Some(g) = &s.gpu {
-            h.gpu.push(g.util);
-            h.vram.push(pct(g.vram_used, g.vram_total));
-        }
-        h.read.push(s.disks.iter().map(|d| d.read).sum::<f64>() as f32);
-        h.write.push(s.disks.iter().map(|d| d.write).sum::<f64>() as f32);
+        self.time.push(&s);
         let (down, up) = s.nets.iter().fold((0.0, 0.0), |a, n| (a.0 + n.down, a.1 + n.up));
-        h.down.push(down as f32);
-        h.up.push(up as f32);
         self.net_total.0 += down * dt;
         self.net_total.1 += up * dt;
         self.snap = s;
@@ -253,6 +235,7 @@ impl Vitals {
 
     fn quit(&mut self, cx: &mut Context<Self>) {
         self.save_settings();
+        self.time.finish();
         if let Some(t) = self.tray.take() {
             t.remove();
         }
@@ -296,7 +279,15 @@ impl Vitals {
             "g" => self.set_sort(Sort::Gpu, cx),
             "v" => self.set_sort(Sort::Vram, cx),
             "s" => self.toggle_settings(cx),
+            "l" => self.set_range(Range::Live, cx),
+            "h" => self.set_range(Range::Hour, cx),
+            "d" => self.set_range(Range::Day, cx),
+            "w" => self.set_range(Range::Week, cx),
             "escape" if self.settings_open => self.toggle_settings(cx),
+            "escape" => {
+                self.detail = None;
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -322,69 +313,14 @@ impl Vitals {
 
     // ---- pieces ----
 
-    fn plot(
-        &mut self,
-        id: ChartId,
-        series: &[(&'static str, Ring, u32)],
-        scale: Scale,
-        format: fn(f32) -> String,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let area = self.areas.entry(id).or_default().clone();
-        let back = self.hover.filter(|h| h.0 == id).map(|h| h.1);
-        let refs: Vec<_> = series.iter().map(|(_, r, c)| (r, rgb(*c))).collect();
-        let tip = back.and_then(|back| {
-            let values: Vec<String> = series
-                .iter()
-                .filter_map(|(n, r, _)| {
-                    let v = format(r.back(back)?);
-                    Some(if n.is_empty() { v } else { format!("{n} {v}") })
-                })
-                .collect();
-            let ago = back as f32 * self.interval() as f32 / 1000.0;
-            let when = if back == 0 { "now".into() } else { format!("{ago:.0}s ago") };
-            (!values.is_empty()).then(|| format!("{}  ·  {when}", values.join("  ")))
-        });
-        let hit = area.clone();
-        let plot = div()
-            .id(("plot", id as usize))
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .child(chart::lines(&refs, scale.max, back, rgb(GRID), area))
-            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
-                let next = chart::sample_at(&hit, e.position).map(|b| (id, b));
-                if next != this.hover {
-                    this.hover = next;
-                    cx.notify();
-                }
-            }))
-            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                if !inside && this.hover.take().is_some() {
-                    cx.notify();
-                }
-            }))
-            .when_some(tip, |d, tip| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(4.))
-                        .left(px(4.))
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .bg(rgb(0x2b2f38))
-                        .text_size(px(11.))
-                        .text_color(rgb(INK))
-                        .child(tip),
-                )
-            });
-        // Room for the top and bottom labels, which reach past the plot.
-        div().flex_1().min_h(px(52.)).py(px(4.)).flex().child(scale.labels()).child(plot)
-    }
-
     fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let wide = window.viewport_size().width > px(700.);
+        let width = window.viewport_size().width;
+        let (wide, roomy) = (width > px(760.), width >= px(600.));
+        let ranges = Range::ALL.map(|(range, label)| {
+            button(label, self.time.range == range)
+                .id(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
+        });
         let paused = self.control.paused.load(Ordering::Relaxed);
         let control = |area, glyph: &'static str, hover: u32| {
             div()
@@ -433,16 +369,23 @@ impl Vitals {
                     .items_center()
                     .gap(px(4.))
                     .pr(px(8.))
-                    .child(
-                        button(if paused { "Resume" } else { "Pause" }, paused)
-                            .id("pause")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
-                    )
-                    .child(
-                        button("On top", self.settings.pinned)
-                            .id("pin")
-                            .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
-                    )
+                    .children(ranges)
+                    .child(div().w(px(6.)))
+                    // Still reachable in a narrow window: Space, and the settings.
+                    .when(roomy || paused, |d| {
+                        d.child(
+                            button(if paused { "Resume" } else { "Pause" }, paused)
+                                .id("pause")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                        )
+                    })
+                    .when(roomy, |d| {
+                        d.child(
+                            button("On top", self.settings.pinned)
+                                .id("pin")
+                                .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
+                        )
+                    })
                     .child(
                         button("Settings", self.settings_open)
                             .id("settings-button")
@@ -474,8 +417,7 @@ impl Vitals {
                     div().w_full().h(relative((c / 100.0).max(0.03))).rounded(px(2.)).bg(rgb(BLUE)),
                 )
         }));
-        let series = [("", self.hist.cpu.clone(), BLUE)];
-        let plot = self.plot(ChartId::Cpu, &series, Scale::percent(), percent, cx);
+        let plot = self.plot(ChartId::Cpu, &[("", CPU, BLUE)], Scale::percent(), percent, cx);
         card("CPU", None).child(head).child(plot).child(cores).child(foot)
     }
 
@@ -493,8 +435,7 @@ impl Vitals {
             ("Committed", format!("{} / {}", gb_n(s.commit), gb(s.commit_limit))),
             ("Cached", gb(s.mem_cached)),
         ]);
-        let series = [("", self.hist.mem.clone(), BLUE)];
-        let plot = self.plot(ChartId::Mem, &series, Scale::percent(), percent, cx);
+        let plot = self.plot(ChartId::Mem, &[("", MEM, BLUE)], Scale::percent(), percent, cx);
         card("Memory", alert).child(headline(format!("{p:.0}"), "%", used)).child(plot).child(foot)
     }
 
@@ -513,8 +454,7 @@ impl Vitals {
             ("Clock", format!("{} MHz", thousands(g.core_mhz as u64))),
             ("Fan", g.fan.map_or("n/a".into(), |f| format!("{f}%"))),
         ]);
-        let series = [("", self.hist.gpu.clone(), BLUE)];
-        let plot = self.plot(ChartId::Gpu, &series, Scale::percent(), percent, cx);
+        let plot = self.plot(ChartId::Gpu, &[("", GPU, BLUE)], Scale::percent(), percent, cx);
         card("GPU", alert).child(head).child(plot).child(foot)
     }
 
@@ -544,8 +484,7 @@ impl Vitals {
             .text_size(px(12.))
             .child(key(BLUE, "LM Studio", gb(lm)))
             .child(key(0x6b7280, "Other", gb(g.vram_used - lm)));
-        let series = [("", self.hist.vram.clone(), BLUE)];
-        let plot = self.plot(ChartId::Vram, &series, Scale::percent(), percent, cx);
+        let plot = self.plot(ChartId::Vram, &[("", VRAM, BLUE)], Scale::percent(), percent, cx);
         card("VRAM", alert)
             .child(headline(format!("{p:.0}"), "%", used))
             .child(plot)
@@ -554,14 +493,14 @@ impl Vitals {
     }
 
     fn disk(&mut self, cx: &mut Context<Self>) -> Div {
-        let (r, w) = (self.hist.read.clone(), self.hist.write.clone());
-        let scale = Scale::rate(r.max().max(w.max()), 1048576.0);
+        let t = &self.time;
+        let scale = Scale::rate(t.highest(READ).max(t.highest(WRITE)), 1048576.0);
         let legend = div()
             .flex()
             .flex_wrap()
             .gap_x(px(14.))
-            .child(key(BLUE, "Read", rate(r.back(0).unwrap_or(0.0))))
-            .child(key(ORANGE, "Write", rate(w.back(0).unwrap_or(0.0))));
+            .child(key(BLUE, "Read", rate(t.last(READ))))
+            .child(key(ORANGE, "Write", rate(t.last(WRITE))));
         let low = self.snap.volumes.iter().any(|v| ratio(v.free, v.total) < 0.05);
         let disks = self.snap.disks.iter().map(|d| {
             let (n, letters) = d.name.split_once(' ').unwrap_or((&d.name, ""));
@@ -585,8 +524,8 @@ impl Vitals {
             .text_size(px(12.))
             .children(disks)
             .children(volumes);
-        let plot =
-            self.plot(ChartId::Disk, &[("Read", r, BLUE), ("Write", w, ORANGE)], scale, rate, cx);
+        let lines = [("Read", READ, BLUE), ("Write", WRITE, ORANGE)];
+        let plot = self.plot(ChartId::Disk, &lines, scale, rate, cx);
         card("Disk", low.then(|| pill(WARN, "Low space")))
             .child(legend)
             .child(plot)
@@ -594,14 +533,14 @@ impl Vitals {
     }
 
     fn network(&mut self, cx: &mut Context<Self>) -> Div {
-        let (d, u) = (self.hist.down.clone(), self.hist.up.clone());
-        let scale = Scale::rate(d.max().max(u.max()), 102400.0);
+        let t = &self.time;
+        let scale = Scale::rate(t.highest(DOWN).max(t.highest(UP)), 102400.0);
         let legend = div()
             .flex()
             .flex_wrap()
             .gap_x(px(14.))
-            .child(key(BLUE, "Down", rate(d.back(0).unwrap_or(0.0))))
-            .child(key(ORANGE, "Up", rate(u.back(0).unwrap_or(0.0))));
+            .child(key(BLUE, "Down", rate(t.last(DOWN))))
+            .child(key(ORANGE, "Up", rate(t.last(UP))));
         let links = self.snap.nets.iter().map(|n| {
             row(n.name.clone(), format!("{} link", bits(n.link_bps)))
         });
@@ -613,11 +552,15 @@ impl Vitals {
             .children(links)
             .child(row("Received".into(), bytes(self.net_total.0)))
             .child(row("Sent".into(), bytes(self.net_total.1)));
-        let plot = self.plot(ChartId::Net, &[("Down", d, BLUE), ("Up", u, ORANGE)], scale, rate, cx);
+        let lines = [("Down", DOWN, BLUE), ("Up", UP, ORANGE)];
+        let plot = self.plot(ChartId::Net, &lines, scale, rate, cx);
         card("Network", None).child(legend).child(plot).child(details)
     }
 
     fn processes(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(d) = &self.detail {
+            return self.busy_card(d, cx);
+        }
         let mut procs: Vec<&Proc> = self.snap.procs.iter().collect();
         let value = |p: &Proc| match self.settings.sort {
             Sort::Cpu => p.cpu as f64,
@@ -689,15 +632,15 @@ impl Render for Vitals {
         let grid = || div().grid().grid_cols(cols).gap(px(10.));
         let top = grid()
             .flex_none()
-            .child(self.cpu(cx).h(px(232.)))
-            .child(self.memory(cx).h(px(232.)))
-            .child(self.gpu(cx).h(px(232.)))
-            .child(self.vram(cx).h(px(232.)));
+            .child(self.cpu(cx).h(px(246.)))
+            .child(self.memory(cx).h(px(246.)))
+            .child(self.gpu(cx).h(px(246.)))
+            .child(self.vram(cx).h(px(246.)));
         let middle = grid()
             .flex_none()
-            .child(self.lm_studio(cx).col_span(wide).h(px(290.)))
-            .child(self.disk(cx).h(px(290.)))
-            .child(self.network(cx).h(px(290.)));
+            .child(self.lm_studio(cx).col_span(wide).h(px(304.)))
+            .child(self.disk(cx).h(px(304.)))
+            .child(self.network(cx).h(px(304.)));
         // On a wide window the tables take whatever height is left.
         let bottom = div()
             .flex()

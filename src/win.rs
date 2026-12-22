@@ -4,8 +4,10 @@ use gpui::Window;
 use std::path::Path;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+use windows::Win32::Globalization::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -57,7 +59,7 @@ pub fn restore_placement(window: &Window, saved: Option<[i32; 4]>) {
                 let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, out, Default::default());
                 let scale = window.scale_factor();
                 let w = ((1256.0 * scale) as i32).min(area.right - area.left);
-                let h = ((900.0 * scale) as i32).min(area.bottom - area.top);
+                let h = ((930.0 * scale) as i32).min(area.bottom - area.top);
                 let left = (area.left + area.right - w) / 2;
                 let top = (area.top + area.bottom - h) / 2;
                 RECT { left, top, right: left + w, bottom: top + h }
@@ -99,6 +101,37 @@ pub fn claim(name: &str) -> bool {
             Err(_) => false,
         }
     }
+}
+
+// ---- local time, written the way the user's Windows does ----
+
+fn local(unix: f64) -> SYSTEMTIME {
+    // Windows counts 100 ns steps from 1601.
+    let ticks = (unix.max(0.0) * 1e7) as u64 + 116_444_736_000_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut out) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        let _ = FileTimeToSystemTime(&ft, &mut utc);
+        let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut out);
+    }
+    out
+}
+
+pub fn clock(unix: f64, seconds: bool) -> String {
+    let flags = if seconds { TIME_FORMAT_FLAGS(0) } else { TIME_NOSECONDS };
+    let mut buf = [0u16; 40];
+    let n = unsafe { GetTimeFormatEx(None, flags, Some(&local(unix)), None, Some(&mut buf)) };
+    String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+}
+
+/// Like "Tue 22".
+pub fn weekday(unix: f64) -> String {
+    let mut buf = [0u16; 40];
+    let (time, format) = (local(unix), w!("ddd d"));
+    let n = unsafe {
+        GetDateFormatEx(None, ENUM_DATE_FORMATS_FLAGS(0), Some(&time), format, Some(&mut buf), None)
+    };
+    String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
 }
 
 // ---- starting with Windows ----

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-/// Samples kept and shown per chart.
+/// Readings kept and shown in the live charts.
 pub const POINTS: usize = 120;
 
 #[derive(Clone, Default)]
@@ -19,16 +19,11 @@ impl Ring {
         self.0.push_back(v);
     }
 
-    pub fn max(&self) -> f32 {
-        self.0.iter().copied().fold(0.0, f32::max)
+    pub fn last(&self) -> f32 {
+        self.0.back().copied().filter(|v| v.is_finite()).unwrap_or(0.0)
     }
 
-    /// The value `back` samples ago.
-    pub fn back(&self, back: usize) -> Option<f32> {
-        self.0.len().checked_sub(back + 1).map(|i| self.0[i])
-    }
-
-    fn values(&self) -> Vec<f32> {
+    pub fn values(&self) -> Vec<f32> {
         self.0.iter().copied().collect()
     }
 }
@@ -36,14 +31,14 @@ impl Ring {
 /// Where a chart was last painted, so mouse positions can be mapped to samples.
 pub type Area = Rc<Cell<Bounds<Pixels>>>;
 
-/// How many samples back the pointer is, or `None` when outside the plot.
-pub fn sample_at(area: &Area, pos: Point<Pixels>) -> Option<usize> {
+/// How many of `slots` back the pointer is, or `None` when outside the plot.
+pub fn sample_at(area: &Area, pos: Point<Pixels>, slots: usize) -> Option<usize> {
     let b = area.get();
     if !b.contains(&pos) || b.size.width <= px(0.) {
         return None;
     }
     let f = (pos.x - b.left()) / b.size.width;
-    Some(((1.0 - f) * (POINTS - 1) as f32).round() as usize)
+    Some(((1.0 - f) * (slots - 1) as f32).round() as usize)
 }
 
 /// Lines at the top, middle and bottom, where the scale's three labels sit.
@@ -54,59 +49,111 @@ fn grid_lines(b: Bounds<Pixels>, color: Rgba, window: &mut Window) {
     }
 }
 
+/// One line. NaN leaves a gap.
+#[derive(Clone)]
+pub struct Series {
+    pub values: Vec<f32>,
+    /// The highest reading behind each averaged value, or empty.
+    pub peaks: Vec<f32>,
+    pub color: Rgba,
+}
+
+pub struct Marks {
+    pub hover: Option<usize>,
+    /// A clicked moment that stays marked.
+    pub pinned: Option<usize>,
+}
+
 /// Lines over a shared 0..`max` scale, newest at the right. The first series gets a soft fill.
 pub fn lines(
-    series: &[(&Ring, Rgba)],
+    series: Vec<Series>,
+    slots: usize,
     max: f32,
-    hover: Option<usize>,
+    marks: Marks,
     grid: Rgba,
     area: Area,
 ) -> impl IntoElement + use<> {
-    let series: Vec<(Vec<f32>, Rgba)> = series.iter().map(|(r, c)| (r.values(), *c)).collect();
     let max = max.max(f32::EPSILON);
     canvas(
         move |b, _, _| area.set(b),
         move |b, _, window, _| {
             grid_lines(b, grid, window);
-            let step = b.size.width / (POINTS - 1) as f32;
-            for (n, (values, color)) in series.iter().enumerate() {
-                if values.len() < 2 {
-                    continue;
-                }
-                let x0 = b.right() - step * (values.len() - 1) as f32;
-                let at = |i: usize| {
-                    let f = (values[i] / max).clamp(0.0, 1.0);
+            let step = b.size.width / (slots - 1) as f32;
+            for (n, s) in series.iter().enumerate() {
+                let x0 = b.right() - step * s.values.len().saturating_sub(1) as f32;
+                let at = |i: usize, v: f32| {
+                    let f = (v / max).clamp(0.0, 1.0);
                     // Keep the 2px stroke inside the plot at both extremes.
                     let h = b.size.height - px(2.);
                     point(x0 + step * i as f32, b.top() + px(1.) + h * (1.0 - f))
                 };
-                if n == 0 {
-                    let mut p = PathBuilder::fill();
-                    p.move_to(point(x0, b.bottom()));
-                    (0..values.len()).for_each(|i| p.line_to(at(i)));
-                    p.line_to(point(b.right(), b.bottom()));
-                    p.close();
+                for run in runs(&s.values) {
+                    let line: Vec<_> = run.clone().map(|i| at(i, s.values[i])).collect();
+                    if line.len() == 1 {
+                        // A lone reading between gaps would otherwise be invisible.
+                        let o = line[0] - point(px(1.), px(1.));
+                        window.paint_quad(fill(Bounds::new(o, size(px(2.), px(2.))), s.color));
+                        continue;
+                    }
+                    if !s.peaks.is_empty() {
+                        let top = run.clone().map(|i| at(i, s.peaks[i].max(s.values[i])));
+                        polygon(top.chain(line.iter().rev().copied()), Rgba { a: 0.28, ..s.color }, window);
+                    }
+                    if n == 0 {
+                        let (first, last) = (line[0].x, line[line.len() - 1].x);
+                        let floor = [point(last, b.bottom()), point(first, b.bottom())];
+                        polygon(line.iter().copied().chain(floor), Rgba { a: 0.12, ..s.color }, window);
+                    }
+                    let mut p = PathBuilder::stroke(px(1.75));
+                    p.move_to(line[0]);
+                    line[1..].iter().for_each(|q| p.line_to(*q));
                     if let Ok(p) = p.build() {
-                        window.paint_path(p, Rgba { a: 0.12, ..*color });
+                        window.paint_path(p, s.color);
                     }
                 }
-                let mut p = PathBuilder::stroke(px(1.75));
-                p.move_to(at(0));
-                (1..values.len()).for_each(|i| p.line_to(at(i)));
-                if let Ok(p) = p.build() {
-                    window.paint_path(p, *color);
-                }
             }
-            if let Some(back) = hover {
-                let x = b.right() - step * back as f32;
-                window.paint_quad(fill(
-                    Bounds::new(point(x, b.top()), size(px(1.), b.size.height)),
-                    rgba(0xffffff50),
-                ));
+            for (back, color, w) in
+                [(marks.hover, 0xffffff50, px(1.)), (marks.pinned, 0xffffffb0, px(1.))]
+            {
+                if let Some(back) = back {
+                    let x = b.right() - step * back as f32;
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, b.top()), size(w, b.size.height)),
+                        rgba(color),
+                    ));
+                }
             }
         },
     )
     .size_full()
+}
+
+fn polygon(points: impl Iterator<Item = Point<Pixels>>, color: Rgba, window: &mut Window) {
+    let mut p = PathBuilder::fill();
+    for (i, q) in points.enumerate() {
+        if i == 0 { p.move_to(q) } else { p.line_to(q) }
+    }
+    p.close();
+    if let Ok(p) = p.build() {
+        window.paint_path(p, color);
+    }
+}
+
+/// The stretches of `values` that have readings.
+fn runs(values: &[f32]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, v) in values.iter().chain([&f32::NAN]).enumerate() {
+        match (v.is_finite(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                out.push(s..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// One column per value, newest at the right, `slots` wide.
@@ -131,4 +178,16 @@ pub fn columns(values: Vec<f32>, slots: usize, max: f32, color: Rgba, grid: Rgba
         },
     )
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs;
+
+    #[test]
+    fn gaps_split_the_line() {
+        let n = f32::NAN;
+        assert_eq!(runs(&[1.0, 2.0, n, 3.0, n, n, 4.0, 5.0]), [0..2, 3..4, 6..8]);
+        assert!(runs(&[n, n]).is_empty() && runs(&[]).is_empty());
+    }
 }

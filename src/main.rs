@@ -2,6 +2,7 @@
 
 mod alerts;
 mod chart;
+mod history;
 mod lm;
 mod pdh;
 mod settings;
@@ -64,7 +65,7 @@ fn main() {
         let options = WindowOptions {
             // The view moves it to its last position first, then shows it.
             show: false,
-            window_min_size: Some(size(px(420.), px(360.))),
+            window_min_size: Some(size(px(440.), px(360.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Vitals".into()),
                 appears_transparent: true,
