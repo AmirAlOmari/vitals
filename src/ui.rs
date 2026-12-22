@@ -12,7 +12,7 @@ mod widgets;
 use crate::Control;
 use crate::core::alerts::{Readings, Watcher};
 use crate::core::lm;
-use crate::core::model::{Proc, Snapshot};
+use crate::core::model::{Part, Proc, Snapshot};
 use crate::core::ports::*;
 use crate::core::settings::{Settings, Sort};
 use chart::Area;
@@ -48,6 +48,10 @@ pub struct Vitals {
     lm: lm::State,
     snap: Snapshot,
     time: Timeline,
+    /// The highest temperature of each part since the start.
+    hottest: HashMap<String, f32>,
+    /// Whether the process card shows temperatures instead.
+    show_temps: bool,
     detail: Option<Detail>,
     /// Bytes received and sent since the window opened.
     net_total: (f64, f64),
@@ -90,6 +94,8 @@ pub struct Os {
     pub autostart: Box<dyn Autostart>,
     /// `None` where there is no such thing as WSL.
     pub guests: Option<Box<dyn Guests>>,
+    /// `None` where the CPU's temperature needs no admin rights, or can't be read at all.
+    pub cpu_temp: Option<Box<dyn ExtraSensors>>,
     pub words: Words,
 }
 
@@ -159,6 +165,8 @@ impl Vitals {
             lm: Default::default(),
             snap: Default::default(),
             time: Timeline::new(setup.history),
+            hottest: HashMap::new(),
+            show_temps: false,
             detail: None,
             net_total: (0.0, 0.0),
             last_sample: std::time::Instant::now(),
@@ -264,6 +272,10 @@ impl Vitals {
         let (down, up) = s.nets.iter().fold((0.0, 0.0), |a, n| (a.0 + n.down, a.1 + n.up));
         self.net_total.0 += down * dt;
         self.net_total.1 += up * dt;
+        for t in &s.temps {
+            let top = self.hottest.entry(t.name.clone()).or_insert(t.celsius);
+            *top = top.max(t.celsius);
+        }
         self.snap = s;
         self.lm = self.models.state().lock().unwrap().clone();
         self.check_alerts();
@@ -304,7 +316,7 @@ impl Vitals {
             vram_used: s.gpu.as_ref().map_or(0, |g| g.vram_used),
             vram_total: s.gpu.as_ref().map_or(0, |g| g.vram_total),
             spilled: self.lm_usage().shared_gpu,
-            gpu_temp: s.gpu.as_ref().map_or(0, |g| g.temp),
+            temps: s.temps.clone(),
             volumes: s.volumes.iter().map(|v| (v.name.clone(), v.free, v.total)).collect(),
         };
         let now = self.started.elapsed().as_secs_f64();
@@ -622,7 +634,11 @@ impl Vitals {
 
     fn cpu(&mut self, cx: &mut Context<Self>) -> Div {
         let s = &self.snap;
-        let head = headline(format!("{:.0}", s.cpu), "%", format!("{:.2} GHz", s.ghz));
+        let mut about = format!("{:.2} GHz", s.ghz);
+        if let Some(t) = s.temps.iter().find(|t| t.part == Part::Cpu) {
+            about += &format!("  ·  {:.0} °C", t.celsius);
+        }
+        let head = headline(format!("{:.0}", s.cpu), "%", about);
         let foot = facts([
             ("Processes", s.processes.to_string()),
             ("Threads", thousands(s.threads as u64)),
@@ -798,6 +814,18 @@ impl Vitals {
         if let Some(d) = &self.detail {
             return self.busy_card(d, cx);
         }
+        let tabs = [(false, "Processes"), (true, "Temperatures")].map(|(temps, label)| {
+            button(label, self.show_temps == temps).id(label).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.show_temps = temps;
+                    cx.notify();
+                },
+            ))
+        });
+        let card = card("Details", Some(div().flex().gap(px(2.)).children(tabs)));
+        if self.show_temps {
+            return self.temperatures(card);
+        }
         let mut procs: Vec<&Proc> = self.snap.procs.iter().collect();
         let value = |p: &Proc| match self.settings.sort {
             Sort::Cpu => p.cpu as f64,
@@ -864,7 +892,7 @@ impl Vitals {
                 .into_iter()
                 .chain(open.then(|| self.guest_rows().into_any_element()))
         });
-        card("Processes", None).child(header).child(
+        card.child(header).child(
             div()
                 .id("process-list")
                 .flex_1()
@@ -873,6 +901,43 @@ impl Vitals {
                 .flex()
                 .flex_col()
                 .children(rows),
+        )
+    }
+
+    fn temperatures(&self, card: Div) -> Div {
+        let cpu_off = self.os.cpu_temp.as_ref().is_some_and(|x| matches!(x.state(), Extra::Off(_)));
+        if self.snap.temps.is_empty() {
+            return card.child(empty("No temperature sensors found."));
+        }
+        let header = table_row()
+            .text_color(rgb(INK3))
+            .child(name_cell().child("Part"))
+            .children(["Now", "Highest", "Limit"].map(|label| cell().child(label)));
+        let degrees = |t: f32| format!("{t:.0} °C");
+        let rows = self.snap.temps.iter().map(|t| {
+            let color = |v: f32| rgb(if t.limit.is_some_and(|l| v >= l) { WARN } else { INK });
+            let top = self.hottest.get(&t.name).copied().unwrap_or(t.celsius);
+            table_row()
+                .child(name_cell().truncate().child(t.name.clone()))
+                .child(cell().text_color(color(t.celsius)).child(degrees(t.celsius)))
+                .child(cell().text_color(color(top)).child(degrees(top)))
+                .child(cell().text_color(rgb(INK3)).child(t.limit.map_or("–".into(), degrees)))
+        });
+        card.child(header).child(
+            div()
+                .id("temperature-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(rows)
+                .child(list_note(
+                    "Highest since Vitals started. Limit is where the maker warns.".into(),
+                ))
+                .when(cpu_off, |d| {
+                    d.child(list_note("The CPU's is optional. Turn it on in the settings.".into()))
+                }),
         )
     }
 

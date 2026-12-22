@@ -1,0 +1,123 @@
+name: Build
+
+on:
+  push:
+    paths-ignore: ["**.md", "**.png"]
+  pull_request:
+    paths-ignore: ["**.md", "**.png"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push makes the older run pointless. On main every run finishes, since all other branches
+# start from the caches it leaves behind.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # Pinned, so that a new compiler is a commit here and not a surprise. It is part of the cache key.
+  RUST: "1.100.1"
+  CARGO_TERM_COLOR: always
+  # Nobody debugs these builds. Without it they are faster and their cache a lot smaller.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+# How the caches work
+#
+# Each job below has its own per system, because tests (debug) and downloads (release) share no
+# compiled code. A cache holds the downloaded crates and every compiled dependency, about 600 of
+# them. Vitals' own code is never in it and always compiled anew.
+#
+# - Key: system, job, compiler, Cargo.toml, Cargo.lock and the CARGO_*, RUST*, CC and CFLAGS
+#   variables. Same key: nothing but Vitals is compiled, and nothing is saved again.
+# - Only the Cargo files changed: the last cache with the same compiler is loaded, Cargo compares
+#   each crate by itself and compiles only those that changed. What is no longer used is dropped
+#   before saving, so caches don't grow forever.
+# - New compiler or other variables: starts from nothing, since old results would be useless.
+# - Branches read the caches of main and save their own only when their key is new. Pull requests
+#   only read.
+#
+# To throw all of them away, change `prefix-key`.
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal --component rustfmt
+      - run: cargo +"$RUST" fmt --check
+
+  build:
+    name: ${{ matrix.job }} (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows, linux]
+        job: [test, release]
+        include:
+          - system: windows
+            runner: windows-2025
+            file: vitals.exe
+          # Not the newest, so that the program also starts on somewhat older systems.
+          - system: linux
+            runner: ubuntu-24.04
+            file: vitals
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Takes seconds, less than loading them from a cache would.
+      - name: Install libraries
+        if: matrix.system == 'linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal
+          rustup default "$RUST"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1
+          shared-key: ${{ matrix.system }}-${{ matrix.job }}
+          # A failing test doesn't make the compiled dependencies any worse.
+          cache-on-failure: true
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Test
+        if: matrix.job == 'test'
+        run: cargo test --locked
+
+      - name: Build
+        if: matrix.job == 'release'
+        run: cargo build --release --locked
+
+      - name: Take one reading
+        if: matrix.job == 'release'
+        run: |
+          target/release/${{ matrix.file }} --dump > reading.txt
+          head -40 reading.txt
+          grep -q "mem_total: [1-9]" reading.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.job == 'release'
+        with:
+          name: vitals-${{ matrix.system }}
+          path: |
+            target/release/${{ matrix.file }}
+            packaging/vitals.*
+          retention-days: 14
+          if-no-files-found: error

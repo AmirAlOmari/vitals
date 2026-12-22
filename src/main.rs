@@ -40,6 +40,10 @@ fn data_dir() -> PathBuf {
 }
 
 fn main() {
+    // First of all, so that nothing else of Vitals ever runs with admin rights.
+    if let Some(code) = os::run_as_helper() {
+        std::process::exit(code);
+    }
     if std::env::args().any(|a| a == "--dump") {
         return dump();
     }

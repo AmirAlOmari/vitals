@@ -21,6 +21,8 @@ pub struct Snapshot {
     pub volumes: Vec<Volume>,
     pub nets: Vec<Net>,
     pub gpu: Option<Gpu>,
+    /// Every temperature there is, the shown GPU's included.
+    pub temps: Vec<Temp>,
     pub procs: Vec<Proc>,
     /// Time spent collecting, for the footer.
     pub cost_ms: f32,
@@ -67,6 +69,28 @@ pub struct Gpu {
     /// `vram_used` and `vram_total` then count that part and the borrowed RAM together.
     pub reserved: Option<u64>,
     pub limited_by: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Part {
+    Cpu,
+    Gpu,
+    /// The hottest spot of a GPU, or its memory. Both run far hotter than the rest of it.
+    GpuSpot,
+    Drive,
+    Ram,
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Temp {
+    /// Different for each one.
+    pub name: String,
+    pub part: Part,
+    pub celsius: f32,
+    /// Where its maker starts to warn, if known.
+    pub limit: Option<f32>,
 }
 
 /// All processes that share an image name, summed.

@@ -3,6 +3,7 @@
 use super::Vitals;
 use super::widgets::*;
 use crate::core::alerts::{RULES, Rule};
+use crate::core::ports::Extra;
 use gpui::prelude::*;
 use gpui::*;
 use std::sync::atomic::Ordering;
@@ -214,7 +215,13 @@ impl Vitals {
                 ),
             )
             .when(s.alerts, |d| {
-                let rows = (0..RULES.len()).map(|i| self.limit_row(i, cx));
+                let rows = (0..RULES.len())
+                    // Not for parts that don't say how warm they are.
+                    .filter(|&i| match RULES[i].rule {
+                        Rule::Heat(part) => self.snap.temps.iter().any(|t| t.part == part),
+                        _ => true,
+                    })
+                    .map(|i| self.limit_row(i, cx));
                 d.child(
                     div()
                         .flex_none()
@@ -225,6 +232,22 @@ impl Vitals {
                         .flex_col()
                         .gap(px(4.))
                         .children(rows),
+                )
+            })
+            .when_some(self.os.cpu_temp.as_ref().map(|x| x.state()), |d, state| {
+                let on = matches!(state, Extra::On(_));
+                d.child(
+                    line("CPU temperature", Some(cpu_temp_note(state))).child(
+                        switch(on)
+                            .id("s-cpu-temp")
+                            .when(state == Extra::Waiting, |d| d.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(x) = &this.os.cpu_temp {
+                                    x.set(!on);
+                                }
+                                cx.notify();
+                            })),
+                    ),
                 )
             })
             .child(
@@ -279,6 +302,20 @@ impl Vitals {
                     cx.stop_propagation();
                 }),
             ))
+    }
+}
+
+/// What the switch for the CPU's temperature says about itself.
+fn cpu_temp_note(state: Extra) -> &'static str {
+    match state {
+        Extra::Off(None) => {
+            "Optional. Windows asks for admin rights once, to add the PawnIO driver and a small helper service. Vitals itself stays without them."
+        }
+        Extra::On(None) => {
+            "Read by a helper service. Turning this off removes it, for which Windows asks again. The PawnIO driver stays, and can be uninstalled in Windows' settings."
+        }
+        Extra::Waiting => "Waiting for Windows…",
+        Extra::Off(Some(problem)) | Extra::On(Some(problem)) => problem,
     }
 }
 

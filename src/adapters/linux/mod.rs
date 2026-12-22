@@ -3,6 +3,7 @@
 mod amd;
 mod autostart;
 mod desktop;
+mod hwmon;
 mod instance;
 pub mod process;
 mod system;
@@ -28,6 +29,11 @@ fn xdg(variable: &str, usual: &str) -> PathBuf {
     set.unwrap_or_else(|| home().join(usual))
 }
 
+/// Nothing here needs admin rights.
+pub fn run_as_helper() -> Option<i32> {
+    None
+}
+
 /// Where Vitals keeps its files unless told otherwise.
 pub fn data_dir() -> PathBuf {
     xdg("XDG_DATA_HOME", ".local/share").join("vitals")
@@ -42,11 +48,19 @@ pub fn monitor() -> Monitor {
         gpus.push(Box::new(card));
         usage = NvidiaUse::new().map(|u| Box::new(u) as _);
     }
-    for card in amd::Amd::all(Path::new("/sys")) {
+    let cards = amd::Amd::all(Path::new("/sys"));
+    // Its temperature comes with its other readings.
+    let shown = cards.first().filter(|_| gpus.is_empty()).map(|c| c.address().to_string());
+    for card in cards {
         usage.get_or_insert_with(|| Box::new(amd::AmdUse::new(&card)));
         gpus.push(Box::new(card));
     }
-    Monitor::new(Box::new(system::System::new()), gpus, usage.unwrap_or(Box::new(NoGpu)))
+    Monitor::new(
+        Box::new(system::System::new()),
+        gpus,
+        usage.unwrap_or(Box::new(NoGpu)),
+        vec![Box::new(hwmon::Hwmon::new(Path::new("/sys"), shown))],
+    )
 }
 
 struct NoGpu;
@@ -73,6 +87,7 @@ pub fn os() -> Os {
         time: Rc::new(time::LinuxTime::new()),
         autostart: Box::new(autostart::DesktopEntry),
         guests: None,
+        cpu_temp: None,
         words: Words {
             start_at_login: "Start at login",
             commit: "RAM + swap",

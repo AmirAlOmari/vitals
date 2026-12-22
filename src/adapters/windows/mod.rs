@@ -1,7 +1,9 @@
 //! Windows.
 
 mod autostart;
+mod cpu_temp;
 mod desktop;
+mod drive_temps;
 mod pdh;
 pub mod process;
 mod system;
@@ -19,6 +21,8 @@ use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::HSTRING;
 
+pub use cpu_temp::run_as_helper;
+
 /// Where Vitals keeps its files unless told otherwise.
 pub fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Vitals")
@@ -26,7 +30,12 @@ pub fn data_dir() -> PathBuf {
 
 pub fn monitor() -> Monitor {
     let gpus = Nvidia::new().map(|g| Box::new(g) as Box<dyn GpuProbe>).into_iter().collect();
-    Monitor::new(Box::new(system::System::new()), gpus, Box::new(system::ProcessGpu::new()))
+    Monitor::new(
+        Box::new(system::System::new()),
+        gpus,
+        Box::new(system::ProcessGpu::new()),
+        vec![Box::new(cpu_temp::Reader::default()), Box::new(drive_temps::DriveTemps::default())],
+    )
 }
 
 /// `false` when another copy already uses this data folder. That one is asked to show itself.
@@ -60,6 +69,7 @@ pub fn os() -> Os {
         time: Rc::new(time::WindowsTime),
         autostart: Box::new(autostart::RunKey),
         guests: Some(Box::new(wsl::Wsl)),
+        cpu_temp: cpu_temp::Helper::new().map(|h| Box::new(h) as _),
         words: Words {
             start_at_login: "Start with Windows",
             commit: "Committed",

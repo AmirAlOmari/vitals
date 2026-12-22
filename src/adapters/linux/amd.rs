@@ -70,6 +70,11 @@ impl Amd {
         })
     }
 
+    /// Where it sits on the PCI bus, like "0000:03:00.0".
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
     fn sensor(&self, name: &str) -> Option<u64> {
         number(self.hwmon.as_ref()?.join(name))
     }

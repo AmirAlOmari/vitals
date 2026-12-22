@@ -5,13 +5,17 @@ Rust and [GPUI](https://gpui.rs).
 
 ![Vitals showing the last 24 hours, with the busiest programs at a chosen moment](screenshot.png)
 
-There is no installer. [Build it](#build), then run `vitals`. It doesn't need admin rights.
+There is no installer. [Build it](#build), or take the latest one from the
+[builds on GitHub](https://github.com/AmirAlOmari/vitals/actions/workflows/build.yml) (needs a GitHub account), then
+run `vitals`. It doesn't need admin rights. The [CPU temperature on Windows](#temperatures) is optional and does.
 
 ## What it does
 
 - **Live charts and a week of history.** Switch between Live, 1h, 24h and 7d at the top. On the longer
   ranges the line is the average and the shaded area reaches up to the peaks.
 - **What caused this spike?** Click any point on a chart to see which programs were busiest then.
+- **Temperatures** of everything that has a sensor, with the highest so far and the maker's limit. Switch
+  the process list to **Temperatures** to see them.
 - **Alerts** as system notifications, each with its own switch and limit.
 - **LM Studio**: speed, context use, a comparison of your models, reply speed by prompt length, and
   buttons to load and unload models.
@@ -44,11 +48,38 @@ same alert stays quiet for 30 minutes.
 |---|---|
 | Reserved memory: what programs asked for, including the page file. On Linux, RAM and swap in use | 95% |
 | A model that spills out of VRAM into system RAM | 1 GB |
-| GPU temperature | 85 °C |
+| Temperature of the CPU | 97 °C |
+| Temperature of the GPU, and of its hot spot and memory | 85 °C and 105 °C |
+| Temperature of a drive | 75 °C |
+| Temperature of the RAM, and of anything else | 80 °C and 95 °C |
 | Free drive space | 20 GB |
 | RAM, CPU for a minute, VRAM | Off |
 
-A drive smaller than the space limit alerts at 10% free instead.
+A drive smaller than the space limit alerts at 10% free instead. Temperature limits are only listed for parts
+that report one. Many processors reach 95 or 100 °C under load by design, hence the high limit.
+
+## Temperatures
+
+| | Windows | Linux |
+|---|---|---|
+| CPU | [Optional](#cpu-temperature-on-windows), AMD Ryzen and Intel | Yes |
+| GPU | NVIDIA | NVIDIA, and AMD with hot spot and memory |
+| Drives | Those that tell Windows, which most NVMe drives do | NVMe. SATA with the `drivetemp` module |
+| RAM, motherboard, Wi-Fi and others | No | Whatever the kernel has a driver for |
+
+### CPU temperature on Windows
+
+Windows leaves this to kernel drivers, and only administrators may use those. So it is off until you turn on
+**CPU temperature** in the settings. Windows then asks for admin rights once, and Vitals:
+
+1. installs [PawnIO](https://pawnio.eu), a signed open-source driver made for this, unless you already have it.
+   It is downloaded from its GitHub releases, and only started if it is exactly the expected file.
+2. adds a small service, `Vitals CPU temperature`, which reads the temperature once a second and shares that
+   one number. It takes no input and gives up all special rights but access to the driver.
+
+Vitals itself keeps running without admin rights. Turning the switch off removes the service, for which
+Windows asks again. PawnIO stays, because other programs may use it. You can uninstall it under
+**Settings > Apps**.
 
 ## LM Studio
 
@@ -87,7 +118,6 @@ to start afresh. Set `VITALS_DATA_DIR` to use another one.
 On Windows:
 
 - GPU and VRAM totals need an NVIDIA card.
-- CPU temperature is missing because Windows only exposes it through a kernel driver.
 - The WSL breakdown runs a small command in each running distribution while it is open, which keeps WSL
   awake.
 

@@ -3,6 +3,8 @@
 //! A condition must hold for a while before it alerts, and must clearly end before it can alert
 //! again, so a value hovering around its limit doesn't nag.
 
+use super::model::{Part, Temp};
+
 const GB: u64 = 1 << 30;
 
 /// The readings the rules look at.
@@ -21,7 +23,7 @@ pub struct Readings {
     pub vram_total: u64,
     /// LM Studio's GPU memory that lives in system RAM.
     pub spilled: u64,
-    pub gpu_temp: u32,
+    pub temps: Vec<Temp>,
     /// Name, free bytes and total bytes.
     pub volumes: Vec<(String, u64, u64)>,
 }
@@ -39,7 +41,8 @@ pub enum Rule {
     Cpu,
     Vram,
     Spill,
-    Heat,
+    /// Too hot, by the kind of part.
+    Heat(Part),
     Disk,
 }
 
@@ -68,15 +71,26 @@ const fn info(
     Info { rule, key, title, unit, min, max, step, default: Limit { on, at } }
 }
 
-pub const RULES: [Info; 7] = [
+/// The range and step for temperatures.
+const HEAT: [f64; 3] = [30.0, 120.0, 1.0];
+
+pub const RULES: [Info; 12] = [
     info(Rule::Commit, "commit", "Reserved memory over", "%", [10.0, 99.0, 1.0], true, 95.0),
     info(Rule::Ram, "ram", "RAM in use over", "%", [10.0, 99.0, 1.0], false, 90.0),
     info(Rule::Cpu, "cpu", "CPU over, for a minute", "%", [10.0, 99.0, 1.0], false, 95.0),
     info(Rule::Vram, "vram", "VRAM in use over", "%", [10.0, 99.0, 1.0], false, 95.0),
     info(Rule::Spill, "spill", "Model spills out of VRAM by", " GB", [0.5, 64.0, 0.5], true, 1.0),
-    info(Rule::Heat, "gpu_temp", "GPU hotter than", " °C", [30.0, 100.0, 1.0], true, 85.0),
+    // Processors run at up to 95 or 100 °C by design, so only what lies beyond is news.
+    info(Rule::Heat(Part::Cpu), "cpu_temp", "CPU hotter than", " °C", HEAT, true, 97.0),
+    info(Rule::Heat(Part::Gpu), "gpu_temp", "GPU hotter than", " °C", HEAT, true, 85.0),
+    info(Rule::Heat(Part::GpuSpot), "gpu_spot_temp", GPU_SPOT, " °C", HEAT, true, 105.0),
+    info(Rule::Heat(Part::Drive), "drive_temp", "Drive hotter than", " °C", HEAT, true, 75.0),
+    info(Rule::Heat(Part::Ram), "ram_temp", "RAM hotter than", " °C", HEAT, true, 80.0),
+    info(Rule::Heat(Part::Other), "other_temp", "Other parts hotter than", " °C", HEAT, true, 95.0),
     info(Rule::Disk, "disk_free", "Drive space under", " GB", [1.0, 2000.0, 5.0], true, 20.0),
 ];
+
+const GPU_SPOT: &str = "GPU hot spot or memory hotter than";
 
 impl Info {
     /// The closest allowed limit, to one decimal.
@@ -101,7 +115,7 @@ impl Default for Limits {
     }
 }
 
-/// A rule, and for drives which one.
+/// A rule, and for drives and temperatures which one.
 type Kind = (Rule, String);
 
 #[derive(Clone, Copy)]
@@ -154,7 +168,15 @@ impl Watcher {
                 // Some shared memory is normal, so VRAM has to be nearly full as well.
                 Rule::Spill if ratio(r.vram_used, r.vram_total) < 0.85 => (0.0, at / 2.0, 10.0),
                 Rule::Spill => (r.spilled as f64 / GB as f64, at / 2.0, 10.0),
-                Rule::Heat => (r.gpu_temp as f64, at - 5.0, 15.0),
+                Rule::Heat(part) => {
+                    for t in r.temps.iter().filter(|t| t.part == part) {
+                        let state = level(t.celsius as f64, at, at - 5.0);
+                        if self.fires(now, (info.rule, t.name.clone()), 15.0, state) {
+                            out.push(too_hot(t, at));
+                        }
+                    }
+                    continue;
+                }
                 Rule::Disk => {
                     for (name, free, total) in &r.volumes {
                         let (free, total) = (*free, *total);
@@ -237,14 +259,24 @@ fn describe(rule: Rule, at: f64, r: &Readings) -> Alert {
                 gb(r.spilled)
             ),
         ),
-        Rule::Heat => (
-            "The GPU is hot",
-            format!("It is at {} °C and has been over {at:.0} °C for a while.", r.gpu_temp),
-        ),
-        // Built where the drive is known.
-        Rule::Disk => ("", String::new()),
+        // Built where the drive or part is known.
+        Rule::Disk | Rule::Heat(_) => ("", String::new()),
     };
     Alert { title: title.into(), body }
+}
+
+fn too_hot(t: &Temp, at: f64) -> Alert {
+    let what = match t.part {
+        Part::Cpu => "The CPU",
+        Part::Gpu => "The GPU",
+        Part::GpuSpot => "Part of the GPU",
+        Part::Drive => "A drive",
+        Part::Ram => "The RAM",
+        Part::Other => "Part of the computer",
+    };
+    let body =
+        format!("{} is at {:.0} °C and has been over {at:.0} °C for a while.", t.name, t.celsius);
+    Alert { title: format!("{what} is hot"), body }
 }
 
 fn gb(b: u64) -> String {
@@ -269,8 +301,13 @@ fn ratio(a: u64, b: u64) -> f64 {
 mod tests {
     use super::*;
 
+    fn warm(part: Part, celsius: f32) -> Readings {
+        let temp = Temp { name: "X".into(), part, celsius, limit: None };
+        Readings { temps: vec![temp], ..Default::default() }
+    }
+
     fn heat(t: u32) -> Readings {
-        Readings { gpu_temp: t, ..Default::default() }
+        warm(Part::Gpu, t as f32)
     }
 
     /// The default limits with one rule changed.
@@ -337,9 +374,9 @@ mod tests {
 
     #[test]
     fn switches_and_limits_are_respected() {
-        assert!(alerts(&heat(90), &with(Rule::Heat, false, 85.0)).is_empty());
-        assert!(alerts(&heat(90), &with(Rule::Heat, true, 95.0)).is_empty());
-        assert_eq!(alerts(&heat(61), &with(Rule::Heat, true, 60.0)).len(), 1);
+        assert!(alerts(&heat(90), &with(Rule::Heat(Part::Gpu), false, 85.0)).is_empty());
+        assert!(alerts(&heat(90), &with(Rule::Heat(Part::Gpu), true, 95.0)).is_empty());
+        assert_eq!(alerts(&heat(61), &with(Rule::Heat(Part::Gpu), true, 60.0)).len(), 1);
         let busy = Readings {
             cpu: 97.0,
             mem_used: 60 * GB,
@@ -360,9 +397,35 @@ mod tests {
         let mut count = |from: u32, to: u32, l: Limits| {
             (from..to).map(|t| w.check(t as f64, &heat(90), &l).len()).sum::<usize>()
         };
-        assert_eq!(count(0, 30, with(Rule::Heat, true, 85.0)), 1);
-        assert_eq!(count(30, 60, with(Rule::Heat, true, 80.0)), 1);
-        assert_eq!(count(60, 90, with(Rule::Heat, false, 80.0)), 0);
-        assert_eq!(count(90, 120, with(Rule::Heat, true, 80.0)), 1);
+        assert_eq!(count(0, 30, with(Rule::Heat(Part::Gpu), true, 85.0)), 1);
+        assert_eq!(count(30, 60, with(Rule::Heat(Part::Gpu), true, 80.0)), 1);
+        assert_eq!(count(60, 90, with(Rule::Heat(Part::Gpu), false, 80.0)), 0);
+        assert_eq!(count(90, 120, with(Rule::Heat(Part::Gpu), true, 80.0)), 1);
+    }
+
+    #[test]
+    fn each_kind_of_part_has_its_own_limit() {
+        let l = Limits::default();
+        assert!(alerts(&warm(Part::Drive, 74.0), &l).is_empty());
+        assert_eq!(alerts(&warm(Part::Drive, 80.0), &l), ["A drive is hot"]);
+        assert!(alerts(&warm(Part::Cpu, 95.0), &l).is_empty(), "normal under load");
+        assert!(alerts(&warm(Part::GpuSpot, 95.0), &l).is_empty());
+        let strict = with(Rule::Heat(Part::Cpu), true, 60.0);
+        assert_eq!(alerts(&warm(Part::Cpu, 61.0), &strict), ["The CPU is hot"]);
+        assert!(
+            alerts(&warm(Part::Cpu, 61.0), &with(Rule::Heat(Part::Cpu), false, 60.0)).is_empty()
+        );
+    }
+
+    #[test]
+    fn hot_drives_alert_one_by_one() {
+        let mut w = Watcher::default();
+        let (l, mut r) = (Limits::default(), warm(Part::Drive, 80.0));
+        r.temps.push(Temp { name: "Y".into(), celsius: 40.0, ..r.temps[0].clone() });
+        let first: Vec<_> = (0..60).flat_map(|t| w.check(t as f64, &r, &l)).collect();
+        assert!(first.len() == 1 && first[0].body.starts_with("X is at 80 °C"));
+        r.temps[1].celsius = 90.0;
+        let second: Vec<_> = (60..120).flat_map(|t| w.check(t as f64, &r, &l)).collect();
+        assert!(second.len() == 1 && second[0].body.starts_with("Y is at 90 °C"));
     }
 }

@@ -2,7 +2,7 @@
 
 use super::history::{Causes, Entry, Record};
 use super::lm;
-use super::model::{Gpu, GpuUses, LinuxGuests, Snapshot};
+use super::model::{Gpu, GpuUses, LinuxGuests, Snapshot, Temp};
 use super::requests::Request;
 use super::settings::Settings;
 use std::io;
@@ -35,6 +35,12 @@ pub trait GpuUseProbe {
     fn every(&self) -> u64 {
         1
     }
+}
+
+/// Temperatures of anything but the shown GPU, which reports its own.
+pub trait TemperatureProbe {
+    /// Adds what it finds. Names may repeat, for two drives of the same model.
+    fn read(&mut self, out: &mut Vec<Temp>);
 }
 
 pub trait SettingsStore {
@@ -113,6 +119,24 @@ pub type TrayHandle = (Box<dyn Tray>, async_channel::Receiver<TrayCommand>);
 pub trait Autostart {
     fn enabled(&self) -> bool;
     fn set(&self, on: bool);
+}
+
+/// Readings that the system only gives to a helper with admin rights. The user decides.
+pub trait ExtraSensors {
+    fn state(&self) -> Extra;
+    /// Returns at once. The system then asks the user for admin rights.
+    fn set(&self, on: bool);
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+// Linux has nothing to ask for.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Extra {
+    /// With what went wrong or remains to be done, if anything.
+    Off(Option<&'static str>),
+    On(Option<&'static str>),
+    /// For the user's answer, or for the setup after it.
+    Waiting,
 }
 
 /// Local time, written the way the user's system does.
