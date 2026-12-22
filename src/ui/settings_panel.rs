@@ -2,13 +2,23 @@
 
 use super::Vitals;
 use super::widgets::*;
+use crate::alerts::RULES;
 use crate::win;
 use gpui::prelude::*;
 use gpui::*;
 use std::sync::atomic::Ordering;
 
+/// An alert limit being typed.
+pub struct LimitEdit {
+    rule: usize,
+    text: String,
+    /// Nothing typed yet, so the first digit replaces the old value.
+    fresh: bool,
+}
+
 impl Vitals {
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.finish_edit();
         self.settings_open = !self.settings_open;
         if self.settings_open {
             // Can also be changed in Task Manager, so look again each time.
@@ -23,7 +33,120 @@ impl Vitals {
         cx.notify();
     }
 
-    pub fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Applies a typed limit, if there is a usable one.
+    pub fn finish_edit(&mut self) {
+        if let Some(e) = self.editing.take()
+            && let Ok(at) = e.text.parse::<f64>()
+        {
+            self.settings.limits.0[e.rule].at = RULES[e.rule].clamp(at);
+        }
+    }
+
+    /// Handles a key while a limit is being typed. Returns `false` when none is.
+    pub fn edit_key(&mut self, key: &str) -> bool {
+        let Some(e) = &mut self.editing else { return false };
+        match key {
+            "enter" | "tab" => self.finish_edit(),
+            "escape" => self.editing = None,
+            "backspace" | "delete" => {
+                if std::mem::take(&mut e.fresh) { e.text.clear() } else { _ = e.text.pop() }
+            }
+            "." | "," if e.fresh || !e.text.contains('.') => {
+                if std::mem::take(&mut e.fresh) {
+                    e.text.clear();
+                }
+                e.text.push('.');
+            }
+            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                if std::mem::take(&mut e.fresh) {
+                    e.text.clear();
+                }
+                if e.text.len() < 5 {
+                    e.text.push_str(d);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn limit_row(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        let (info, limit) = (&RULES[i], self.settings.limits.0[i]);
+        let step = |glyph: &'static str, by: f64| {
+            button(glyph, false).px(px(7.)).id((glyph, i)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let l = &mut this.settings.limits.0[i];
+                    // Lands on whole steps even after an odd typed value.
+                    let steps = l.at / info.step;
+                    let next = if by > 0.0 { (steps + 0.01).floor() } else { (steps - 0.01).ceil() };
+                    l.at = info.clamp((next + by) * info.step);
+                    cx.notify();
+                },
+            ))
+        };
+        let edit = self.editing.as_ref().filter(|e| e.rule == i);
+        let shown = match edit {
+            Some(e) => e.text.clone(),
+            None => format!("{}{}", limit.at, info.unit),
+        };
+        let value = div()
+            .id(("limit", i))
+            .w(px(62.))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(if edit.is_some() { BLUE } else { 0x363b45 }))
+            .text_size(px(12.))
+            .cursor_text()
+            .child(
+                div()
+                    .when(edit.is_some_and(|e| e.fresh), |d| d.bg(rgb(0x2f5f9e)))
+                    .child(shown),
+            )
+            .when(edit.is_some_and(|e| !e.fresh), |d| {
+                d.child(div().w(px(1.)).h(px(13.)).bg(rgb(INK)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let text = this.settings.limits.0[i].at.to_string();
+                this.editing = Some(LimitEdit { rule: i, text, fresh: true });
+                cx.notify();
+            }));
+        div()
+            .h(px(24.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(if limit.on { INK } else { INK3 }))
+                    .child(info.title),
+            )
+            .when(limit.on, |d| {
+                d.child(
+                    div().flex().items_center().child(step("−", -1.0)).child(value).child(step("+", 1.0)),
+                )
+            })
+            .child(switch(limit.on).id(("limit-on", i)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.settings.limits.0[i].on ^= true;
+                    cx.notify();
+                },
+            )))
+    }
+
+    pub fn settings_panel(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let s = &self.settings;
         let speeds = [(500, "0.5s"), (1000, "1s"), (2000, "2s")].map(|(ms, label)| {
             button(label, s.interval_ms == ms)
@@ -41,7 +164,9 @@ impl Vitals {
             .absolute()
             .top(px(40.))
             .right(px(12.))
-            .w(px(330.))
+            .w(px(380.))
+            .max_h(window.viewport_size().height - px(56.))
+            .overflow_y_scroll()
             .p(px(14.))
             .flex()
             .flex_col()
@@ -60,7 +185,7 @@ impl Vitals {
             .child(
                 line(
                     "Alerts",
-                    Some("Memory nearly used up, a model that doesn't fit in VRAM, a GPU at 85 °C, or a drive with under 20 GB free"),
+                    Some("Windows notifications when a limit is passed. Click a number to type one."),
                 )
                 .child(div().flex().items_center().gap(px(6.)).when(s.alerts, |d| d.child(test)).child(
                     switch(s.alerts).id("s-alerts").on_click(cx.listener(|this, _, _, cx| {
@@ -69,6 +194,20 @@ impl Vitals {
                     })),
                 )),
             )
+            .when(s.alerts, |d| {
+                let rows = (0..RULES.len()).map(|i| self.limit_row(i, cx));
+                d.child(
+                    div()
+                        .flex_none()
+                        .pl(px(12.))
+                        .border_l_1()
+                        .border_color(rgb(0x363b45))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(rows),
+                )
+            })
             .child(
                 line("Keep running when closed", Some("Stays in the tray, next to the clock")).child(
                     switch(s.close_to_tray).id("s-tray").on_click(cx.listener(|this, _, _, cx| {
@@ -107,16 +246,24 @@ impl Vitals {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.finish_edit();
                     this.settings_open = false;
                     cx.notify();
                 }),
             )
-            .child(panel.top(px(4.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+            .child(panel.top(px(4.)).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_edit();
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
     }
 }
 
 fn line(title: &'static str, note: Option<&'static str>) -> Div {
-    div().flex().items_center().justify_between().gap(px(12.)).child(
+    div().flex_none().flex().items_center().justify_between().gap(px(12.)).child(
         div()
             .flex_1()
             .min_w_0()

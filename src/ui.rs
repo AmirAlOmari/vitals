@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use settings_panel::LimitEdit;
 use timeline::*;
 use widgets::*;
 
@@ -48,6 +49,7 @@ pub struct Vitals {
     saved: Settings,
     data_dir: PathBuf,
     settings_open: bool,
+    editing: Option<LimitEdit>,
     /// Whether the window has been visible yet.
     shown: bool,
     starts_with_windows: bool,
@@ -127,6 +129,7 @@ impl Vitals {
             settings: setup.settings,
             data_dir: setup.data_dir,
             settings_open: false,
+            editing: None,
             shown: false,
             starts_with_windows: false,
             tray,
@@ -152,9 +155,19 @@ impl Vitals {
     }
 
     fn check_alerts(&mut self) {
+        if !self.settings.alerts {
+            // Turning alerts back on starts afresh.
+            self.watcher = Watcher::default();
+            return;
+        }
         let s = &self.snap;
         let top = s.procs.iter().max_by_key(|p| p.mem);
+        let busiest = s.procs.iter().max_by(|a, b| a.cpu.total_cmp(&b.cpu));
         let readings = Readings {
+            cpu: s.cpu,
+            top_cpu: busiest.map(|p| (p.name.clone(), p.cpu)).unwrap_or_default(),
+            mem_used: s.mem_used,
+            mem_total: s.mem_total,
             commit: s.commit,
             commit_limit: s.commit_limit,
             top_memory: top.map(|p| (p.name.clone(), p.mem)).unwrap_or_default(),
@@ -165,8 +178,9 @@ impl Vitals {
             volumes: s.volumes.iter().map(|v| (v.letter, v.free, v.total)).collect(),
         };
         // Checked even when alerts are off, so turning them on doesn't report old news.
-        let alerts = self.watcher.check(self.started.elapsed().as_secs_f64(), &readings);
-        if let Some(t) = self.tray.as_ref().filter(|_| self.settings.alerts) {
+        let now = self.started.elapsed().as_secs_f64();
+        let alerts = self.watcher.check(now, &readings, &self.settings.limits);
+        if let Some(t) = &self.tray {
             alerts.into_iter().for_each(|a| t.notify(a.title, a.body));
         }
     }
@@ -268,6 +282,9 @@ impl Vitals {
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_key(&e.keystroke.key) {
+            return cx.notify();
+        }
         match e.keystroke.key.as_str() {
             "space" => self.toggle_pause(cx),
             "1" => self.set_interval(500, cx),
@@ -678,6 +695,6 @@ impl Render for Vitals {
                     .child(middle)
                     .child(bottom),
             )
-            .when(self.settings_open, |d| d.child(self.settings_panel(cx)))
+            .when(self.settings_open, |d| d.child(self.settings_panel(window, cx)))
     }
 }

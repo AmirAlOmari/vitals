@@ -1,5 +1,6 @@
 //! Choices that survive a restart, kept in `%LOCALAPPDATA%\Vitals\settings.json`.
 
+use crate::alerts::{Limits, RULES};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,7 @@ pub struct Settings {
     pub pinned: bool,
     pub token_stats: bool,
     pub alerts: bool,
+    pub limits: Limits,
     pub close_to_tray: bool,
     /// Whether the user has been told that closing keeps Vitals in the tray.
     pub tray_hint_shown: bool,
@@ -47,6 +49,7 @@ impl Default for Settings {
             pinned: false,
             token_stats: true,
             alerts: true,
+            limits: Limits::default(),
             close_to_tray: true,
             tray_hint_shown: false,
         }
@@ -77,6 +80,12 @@ impl Settings {
             let w: [i32; 4] = n.try_into().ok()?;
             (w[2] - w[0] >= 100 && w[3] - w[1] >= 40).then_some(w)
         });
+        let mut limits = d.limits;
+        for (info, l) in RULES.iter().zip(&mut limits.0) {
+            let v = &v["alert_limits"][info.key];
+            l.on = v["on"].as_bool().unwrap_or(l.on);
+            l.at = v["at"].as_f64().map_or(l.at, |at| info.clamp(at));
+        }
         Self {
             window,
             maximized: flag("maximized", d.maximized),
@@ -88,12 +97,18 @@ impl Settings {
             pinned: flag("on_top", d.pinned),
             token_stats: flag("token_stats", d.token_stats),
             alerts: flag("alerts", d.alerts),
+            limits,
             close_to_tray: flag("close_to_tray", d.close_to_tray),
             tray_hint_shown: flag("tray_hint_shown", d.tray_hint_shown),
         }
     }
 
     fn to_json(&self) -> Value {
+        let limits: serde_json::Map<String, Value> = RULES
+            .iter()
+            .zip(self.limits.0)
+            .map(|(info, l)| (info.key.into(), json!({ "on": l.on, "at": l.at })))
+            .collect();
         json!({
             "window": self.window,
             "maximized": self.maximized,
@@ -102,6 +117,7 @@ impl Settings {
             "on_top": self.pinned,
             "token_stats": self.token_stats,
             "alerts": self.alerts,
+            "alert_limits": limits,
             "close_to_tray": self.close_to_tray,
             "tray_hint_shown": self.tray_hint_shown,
         })
@@ -116,7 +132,11 @@ mod tests {
     fn survives_a_round_trip_and_bad_files() {
         let dir = std::env::temp_dir().join(format!("vitals-test-settings-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
+        let mut limits = Limits::default();
+        limits.0[1].on = true;
+        limits.0[4].at = 2.5;
         let s = Settings {
+            limits,
             window: Some([-1200, 40, -300, 740]),
             maximized: true,
             interval_ms: 2000,
@@ -131,7 +151,8 @@ mod tests {
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), "{ not json").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
-        let odd = json!({"interval_ms": 1, "window": [0, 0, 5, 5], "sort": "x", "alerts": "yes"});
+        let odd = json!({"interval_ms": 1, "window": [0, 0, 5, 5], "sort": "x", "alerts": "yes",
+            "alert_limits": {"commit": 5, "ram": {"on": 1, "at": "x"}}});
         assert_eq!(Settings::from_json(&odd), Settings::default());
         std::fs::remove_dir_all(dir).unwrap();
     }
