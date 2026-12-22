@@ -89,7 +89,7 @@ impl Vitals {
         })
         .detach();
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         Self {
             control,
             lm_shared,

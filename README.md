@@ -39,10 +39,11 @@ Vitals connects to LM Studio's local server on port 1234. Set `VITALS_LMS_PORT` 
 
 ## Build
 
-Needs Rust 1.91 or newer, plus the Visual Studio C++ tools and the Windows SDK.
+Needs Rust 1.100 or newer, plus the Visual Studio C++ tools and the Windows SDK.
 
 ```powershell
 cargo build --release
 ```
 
-GPUI is held at 0.2.2 because 0.3 does not compile on Rust 1.91.
+If linking fails with `LNK1104: cannot open file`, the project path is too long for the linker. Move the
+project somewhere shorter, or set `CARGO_TARGET_DIR` to a short folder.

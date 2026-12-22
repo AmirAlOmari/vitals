@@ -47,7 +47,7 @@ fn main() {
         .expect("start sampler thread");
     let _ = control.sampler.set(thread.thread().clone());
 
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1240.), px(860.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -59,12 +59,15 @@ fn main() {
             }),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let window = cx.open_window(options, |window, cx| {
             cx.new(|cx| ui::Vitals::new(control, lm, rx, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            window.await.expect("open window");
+            cx.update(|cx| cx.activate(true));
         })
-        .expect("open window");
-        cx.on_window_closed(|cx| cx.quit()).detach();
-        cx.activate(true);
+        .detach();
     });
 }
 
