@@ -140,6 +140,13 @@ impl Timeline {
         if self.range == Range::Live { POINTS } else { SLOTS }
     }
 
+    /// The live line, whatever range the main window shows. Only the newest half, for the strip.
+    pub fn live(&self, metric: usize, color: u32) -> Series {
+        let mut values = self.live[metric].values();
+        values.drain(..values.len().saturating_sub(POINTS / 2));
+        Series { values, peaks: Vec::new(), color: rgb(color) }
+    }
+
     fn series(&self, metric: usize, color: u32) -> Series {
         let (values, peaks) = if self.range == Range::Live {
             (self.live[metric].values(), Vec::new())

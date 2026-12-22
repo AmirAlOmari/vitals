@@ -12,6 +12,7 @@ mod sys;
 mod tray;
 mod ui;
 mod win;
+mod wsl;
 
 use gpui::*;
 use std::sync::Arc;
@@ -75,12 +76,16 @@ fn main() {
             }),
             ..Default::default()
         };
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
         let setup = ui::Setup { control, lm, samples: rx, settings, data_dir, tray, start_hidden };
         let window =
             cx.open_window(options, |window, cx| cx.new(|cx| ui::Vitals::new(setup, window, cx)));
-        cx.spawn(async move |_| {
-            window.await.expect("open window");
+        cx.spawn(async move |cx| {
+            let main = window.await.expect("open window").window_id();
+            // The compact strip comes and goes without ending the program.
+            cx.update(|cx| {
+                let quit = move |cx: &mut App, id| if id == main { cx.quit() };
+                cx.on_window_closed(quit).detach();
+            });
         })
         .detach();
     });

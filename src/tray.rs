@@ -16,6 +16,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Show,
+    Compact,
     Pause,
     Quit,
 }
@@ -25,6 +26,7 @@ struct Shared {
     tip: String,
     tip_changed: bool,
     paused: bool,
+    compact: bool,
     notes: Vec<(String, String)>,
 }
 
@@ -91,16 +93,17 @@ impl Tray {
     }
 
     /// The text shown when the pointer rests on the icon.
-    pub fn set_status(&self, tip: String, paused: bool) {
+    pub fn set_status(&self, tip: String, paused: bool, compact: bool) {
         let same = {
             let s = self.shared.lock().unwrap();
-            s.tip == tip && s.paused == paused
+            s.tip == tip && s.paused == paused && s.compact == compact
         };
         if !same {
             self.update(|s| {
                 s.tip = tip;
                 s.tip_changed = true;
                 s.paused = paused;
+                s.compact = compact;
             });
         }
     }
@@ -223,11 +226,18 @@ fn send(c: Command) {
 }
 
 unsafe fn menu(h: HWND, x: i32, y: i32) {
-    let paused = LOCAL.with_borrow(|l| l.as_ref().is_some_and(|l| l.shared.lock().unwrap().paused));
+    let (paused, compact) = LOCAL.with_borrow(|l| {
+        l.as_ref().map_or((false, false), |l| {
+            let s = l.shared.lock().unwrap();
+            (s.paused, s.compact)
+        })
+    });
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(m, MF_STRING, 1, w!("Open Vitals"));
         let _ = SetMenuDefaultItem(m, 1, 0);
+        let check = if compact { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(m, MF_STRING | check, 4, w!("Compact strip"));
         let _ = AppendMenuW(m, MF_STRING, 2, if paused { w!("Resume") } else { w!("Pause") });
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m, MF_STRING, 3, w!("Quit"));
@@ -239,6 +249,7 @@ unsafe fn menu(h: HWND, x: i32, y: i32) {
             1 => send(Command::Show),
             2 => send(Command::Pause),
             3 => send(Command::Quit),
+            4 => send(Command::Compact),
             _ => {}
         }
     }

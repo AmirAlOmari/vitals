@@ -28,6 +28,9 @@ pub struct Settings {
     /// Left, top, right and bottom of the window when it isn't maximized, in screen pixels.
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
+    /// Whether the compact strip is open, and its top left corner in screen pixels.
+    pub compact: bool,
+    pub strip_at: Option<[i32; 2]>,
     pub interval_ms: u64,
     pub sort: Sort,
     pub pinned: bool,
@@ -44,6 +47,8 @@ impl Default for Settings {
         Self {
             window: None,
             maximized: false,
+            compact: false,
+            strip_at: None,
             interval_ms: 1000,
             sort: Sort::Cpu,
             pinned: false,
@@ -89,6 +94,10 @@ impl Settings {
         Self {
             window,
             maximized: flag("maximized", d.maximized),
+            compact: flag("compact", d.compact),
+            strip_at: serde_json::from_value::<[i16; 2]>(v["strip_at"].clone())
+                .ok()
+                .map(|p| p.map(i32::from)),
             interval_ms: v["interval_ms"]
                 .as_u64()
                 .filter(|ms| [500, 1000, 2000].contains(ms))
@@ -112,6 +121,8 @@ impl Settings {
         json!({
             "window": self.window,
             "maximized": self.maximized,
+            "compact": self.compact,
+            "strip_at": self.strip_at,
             "interval_ms": self.interval_ms,
             "sort": SORTS.iter().find(|s| s.0 == self.sort).map(|s| s.1),
             "on_top": self.pinned,
@@ -139,6 +150,8 @@ mod tests {
             limits,
             window: Some([-1200, 40, -300, 740]),
             maximized: true,
+            compact: true,
+            strip_at: Some([-50, 1200]),
             interval_ms: 2000,
             sort: Sort::Vram,
             pinned: true,

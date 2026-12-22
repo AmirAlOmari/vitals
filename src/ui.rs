@@ -3,9 +3,11 @@
 mod lm_cards;
 mod lm_tabs;
 mod settings_panel;
+mod strip;
 mod timeline;
 mod widgets;
 
+use crate::wsl;
 use crate::chart::Area;
 use crate::alerts::{Readings, Watcher};
 use crate::lm;
@@ -59,6 +61,10 @@ pub struct Vitals {
     dot_area: Area,
     /// A busy copy whose unload button was clicked once.
     confirm_unload: Option<String>,
+    main: AnyWindowHandle,
+    strip: Option<AnyWindowHandle>,
+    /// The Linux side of the process list, while it is open.
+    wsl: Option<wsl::Watch>,
     /// Whether the window has been visible yet.
     shown: bool,
     starts_with_windows: bool,
@@ -115,7 +121,9 @@ impl Vitals {
         }
         win::restore_placement(window, setup.settings.window);
         // Without a tray icon there would be no way to bring a hidden window back.
-        if !setup.start_hidden || tray.is_none() {
+        if setup.settings.compact {
+            cx.defer_in(window, |this, window, cx| this.open_strip(window, cx));
+        } else if !setup.start_hidden || tray.is_none() {
             cx.defer_in(window, |this, window, _| this.show(window));
         }
         if setup.settings.pinned {
@@ -144,6 +152,9 @@ impl Vitals {
             dot_hover: None,
             dot_area: Default::default(),
             confirm_unload: None,
+            main: window.window_handle(),
+            strip: None,
+            wsl: None,
             shown: false,
             starts_with_windows: false,
             tray,
@@ -207,7 +218,8 @@ impl Vitals {
             let vram = pct(g.vram_used, g.vram_total);
             tip += &format!("\nGPU {:.0}%  ·  VRAM {vram:.0}%  ·  {} °C", g.util, g.temp);
         }
-        t.set_status(if paused { "Vitals (paused)".into() } else { tip }, paused);
+        let tip = if paused { "Vitals (paused)".into() } else { tip };
+        t.set_status(tip, paused, self.settings.compact);
     }
 
     fn save_settings(&mut self) {
@@ -235,7 +247,12 @@ impl Vitals {
 
     fn on_command(&mut self, c: Command, window: &mut Window, cx: &mut Context<Self>) {
         match c {
-            Command::Show => self.show(window),
+            Command::Show => {
+                self.close_strip(cx);
+                self.show(window);
+            }
+            Command::Compact if self.settings.compact => self.close_strip(cx),
+            Command::Compact => self.open_strip(window, cx),
             Command::Pause => self.toggle_pause(cx),
             Command::Quit => self.quit(cx),
         }
@@ -255,6 +272,7 @@ impl Vitals {
             );
         }
         self.settings_open = false;
+        self.wsl = None;
         self.save_settings();
         win::hide(window);
         false
@@ -309,6 +327,7 @@ impl Vitals {
             "g" => self.set_sort(Sort::Gpu, cx),
             "v" => self.set_sort(Sort::Vram, cx),
             "s" => self.toggle_settings(cx),
+            "k" => self.open_strip(window, cx),
             "l" => self.set_range(Range::Live, cx),
             "h" => self.set_range(Range::Hour, cx),
             "d" => self.set_range(Range::Day, cx),
@@ -345,7 +364,7 @@ impl Vitals {
 
     fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let width = window.viewport_size().width;
-        let (wide, roomy) = (width > px(760.), width >= px(600.));
+        let (wide, roomy) = (width > px(820.), width >= px(680.));
         let ranges = Range::ALL.map(|(range, label)| {
             button(label, self.time.range == range)
                 .id(label)
@@ -411,6 +430,11 @@ impl Vitals {
                     })
                     .when(roomy, |d| {
                         d.child(
+                            button("Compact", false)
+                                .id("compact")
+                                .on_click(cx.listener(|this, _, w, cx| this.open_strip(w, cx))),
+                        )
+                        .child(
                             button("On top", self.settings.pinned)
                                 .id("pin")
                                 .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
@@ -616,11 +640,20 @@ impl Vitals {
             .child(head("Memory", Sort::Mem))
             .child(head("GPU", Sort::Gpu))
             .child(head("VRAM", Sort::Vram));
-        let rows = procs.into_iter().take(40).map(|p| {
+        let rows = procs.into_iter().take(40).flat_map(|p| {
             let zero = |on: bool, s: String| {
                 cell().text_color(rgb(if on { INK } else { INK3 })).child(s)
             };
-            table_row()
+            // All of WSL is this one process, so it can be opened up.
+            let linux = matches!(p.name.as_str(), "vmmemWSL" | "vmmem");
+            let open = linux && self.wsl.is_some();
+            let row = table_row()
+                .id(SharedString::from(format!("process-{}", p.name)))
+                .when(linux, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgb(TRACK)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_wsl(cx)))
+                })
                 .child(
                     name_cell()
                         .flex()
@@ -628,12 +661,17 @@ impl Vitals {
                         .child(div().truncate().child(p.name.clone()))
                         .when(p.count > 1, |d| {
                             d.child(div().text_color(rgb(INK3)).child(format!("×{}", p.count)))
+                        })
+                        .when(linux, |d| {
+                            let label = if open { "Linux programs ▴" } else { "Linux programs ▾" };
+                            d.child(div().text_color(rgb(INK3)).child(label))
                         }),
                 )
                 .child(zero(p.cpu >= 0.05, format!("{:.1}%", p.cpu)))
                 .child(zero(true, bytes(p.mem as f64)))
                 .child(zero(p.gpu >= 0.5, if p.gpu >= 0.5 { format!("{:.0}%", p.gpu) } else { "–".into() }))
-                .child(zero(p.vram > 0, if p.vram > 0 { bytes(p.vram as f64) } else { "–".into() }))
+                .child(zero(p.vram > 0, if p.vram > 0 { bytes(p.vram as f64) } else { "–".into() }));
+            [row.into_any_element()].into_iter().chain(open.then(|| self.wsl_rows().into_any_element()))
         });
         card("Processes", None).child(header).child(
             div()
@@ -646,6 +684,66 @@ impl Vitals {
                 .children(rows),
         )
     }
+
+    fn toggle_wsl(&mut self, cx: &mut Context<Self>) {
+        self.wsl = match self.wsl.take() {
+            Some(_) => None,
+            None => Some(wsl::Watch::start(self.snap.cores.len())),
+        };
+        cx.notify();
+    }
+
+    fn wsl_rows(&self) -> Div {
+        let list = div()
+            .flex_none()
+            .ml(px(4.))
+            .pl(px(12.))
+            .mb(px(6.))
+            .border_l_1()
+            .border_color(rgb(0x363b45))
+            .flex()
+            .flex_col();
+        let line = |name: Div, cpu: Option<f32>, mem: u64| {
+            table_row()
+                .child(name)
+                .child(cell().child(cpu.map_or("–".into(), |c| format!("{c:.1}%"))))
+                .child(cell().child(bytes(mem as f64)))
+                // Keeps the columns above in line.
+                .child(cell())
+                .child(cell())
+        };
+        let note = |text: String| list_note(text);
+        let state = self.wsl.as_ref().and_then(|w| w.state.lock().unwrap().clone());
+        let b = match state {
+            None => return list.child(note("Asking WSL…".into())),
+            Some(Err(e)) => return list.child(note(e)),
+            Some(Ok(b)) => b,
+        };
+        let several = b.procs.iter().any(|p| p.distro != b.procs[0].distro);
+        let rows = b.procs.iter().take(8).map(|p| {
+            let mut extra = if p.count > 1 { format!("×{}", p.count) } else { String::new() };
+            if several {
+                extra = format!("{extra}  {}", p.distro).trim().into();
+            }
+            let name = name_cell()
+                .flex()
+                .gap(px(6.))
+                .child(div().truncate().child(p.name.clone()))
+                .child(div().flex_none().text_color(rgb(INK3)).child(extra));
+            line(name, p.cpu, p.mem)
+        });
+        list.child(note(format!(
+            "{} in programs, {} in file cache, of {} that WSL may use",
+            bytes(b.programs as f64),
+            bytes(b.cache as f64),
+            bytes(b.total as f64)
+        )))
+        .children(rows)
+    }
+}
+
+fn list_note(text: String) -> Div {
+    div().py(px(3.)).text_size(px(12.)).text_color(rgb(INK2)).child(text)
 }
 
 impl Render for Vitals {

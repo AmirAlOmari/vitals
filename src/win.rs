@@ -76,6 +76,42 @@ pub fn restore_placement(window: &Window, saved: Option<[i32; 4]>) {
     }
 }
 
+/// Puts the strip where it was, or at the bottom right of the main screen, and shows it without
+/// taking the keyboard from another program.
+///
+/// `size` is in logical pixels. It is set here because GPUI only applies a hidden window's own size
+/// when the window is activated, which the strip never is. Call this outside GPUI's updates, or it
+/// misses the change of size.
+pub fn place_strip(h: HWND, scale: f32, saved: Option<[i32; 2]>, size: [f32; 2]) {
+    unsafe {
+        let (mut r, mut c) = (RECT::default(), RECT::default());
+        let _ = GetWindowRect(h, &mut r);
+        let _ = GetClientRect(h, &mut c);
+        let [w, t] = size.map(|v| (v * scale).round() as i32);
+        // The invisible frame around the content.
+        let (w, t) = (w + (r.right - r.left) - c.right, t + (r.bottom - r.top) - c.bottom);
+        let on_screen = |[x, y]: &[i32; 2]| {
+            let r = RECT { left: *x, top: *y, right: x + w, bottom: y + t };
+            !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid()
+        };
+        let [x, y] = saved.filter(on_screen).unwrap_or_else(|| {
+            let mut area = RECT { left: 0, top: 0, right: 1280, bottom: 900 };
+            let out = Some(&mut area as *mut _ as *mut _);
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, out, Default::default());
+            [area.right - w - 12, area.bottom - t - 12]
+        });
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, t, flags);
+    }
+}
+
+/// The window's top left corner in screen pixels.
+pub fn corner(window: &Window) -> Option<[i32; 2]> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd(window)?, &mut r) }.ok()?;
+    Some([r.left, r.top])
+}
+
 /// Shows a hidden or minimized window and brings it to the front.
 pub fn reveal(window: &Window, maximize: bool) {
     let Some(h) = hwnd(window) else { return };
