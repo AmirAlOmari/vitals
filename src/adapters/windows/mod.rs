@@ -12,7 +12,7 @@ mod wsl;
 use crate::adapters::nvidia::Nvidia;
 use crate::core::monitor::Monitor;
 use crate::core::ports::{GpuProbe, TrayHandle};
-use crate::ui::Os;
+use crate::ui::{Os, Words};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -60,5 +60,11 @@ pub fn os() -> Os {
         time: Rc::new(time::WindowsTime),
         autostart: Box::new(autostart::RunKey),
         guests: Some(Box::new(wsl::Wsl)),
+        words: Words {
+            start_at_login: "Start with Windows",
+            commit: "Committed",
+            commit_full: "Commit nearly full",
+            commit_over: "Reserved memory over",
+        },
     }
 }

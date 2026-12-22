@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Vitals
+Comment=System, GPU and LM Studio monitor
+Exec=vitals
+Icon=vitals
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=vitals

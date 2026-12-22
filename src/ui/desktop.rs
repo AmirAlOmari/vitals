@@ -3,10 +3,35 @@
 //! A port like those in `core::ports`, but it speaks of GPUI windows, so it lives with the UI. The
 //! core never learns that windows exist.
 
-use gpui::Window;
+use gpui::{Window, WindowBounds, WindowKind};
+
+/// Who draws the main window's title bar and moves the window.
+// No system uses all of them.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Frame {
+    /// Vitals draws it. The system recognises the drag area and the buttons by where they are.
+    Marked,
+    /// Vitals draws it, and also handles moving, resizing and the buttons.
+    Own,
+    /// The system draws its own above the window.
+    System,
+}
 
 pub trait Desktop {
-    /// Called once for the main window, before it is shown.
+    /// Whether a window can be hidden and shown again. Otherwise it is closed and opened anew.
+    fn can_hide(&self) -> bool;
+    /// Whether a program can keep its main window on top.
+    fn can_pin(&self) -> bool;
+    fn frame(&self, window: &Window) -> Frame;
+    /// Font for all text.
+    fn font(&self) -> &'static str;
+    /// Position and size to open the main window with, where that has to be known beforehand.
+    fn opening_bounds(&self, saved: Option<[i32; 4]>, maximized: bool) -> Option<WindowBounds>;
+    /// The kinds of window to try for the compact strip, best first.
+    fn strip_kinds(&self) -> Vec<WindowKind>;
+
+    /// Called once for each main window, before it is shown.
     fn prepare(&self, window: &Window);
     fn set_topmost(&self, window: &Window, on: bool);
     fn hide(&self, window: &Window);

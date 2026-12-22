@@ -16,7 +16,7 @@ use crate::core::model::{Proc, Snapshot};
 use crate::core::ports::*;
 use crate::core::settings::{Settings, Sort};
 use chart::Area;
-use desktop::Desktop;
+use desktop::{Desktop, Frame};
 use gpui::prelude::*;
 use gpui::*;
 use lm_tabs::LmTab;
@@ -27,6 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use timeline::*;
 use widgets::*;
+
+/// How long a start in the tray waits for the icon to appear before opening the window instead.
+const TRAY_WAIT_S: f64 = 20.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ChartId {
@@ -64,12 +67,15 @@ pub struct Vitals {
     dot_area: Area,
     /// A busy copy whose unload button was clicked once.
     confirm_unload: Option<String>,
-    main: AnyWindowHandle,
+    /// `None` while closed to the tray or swapped for the strip, where windows can't be hidden.
+    main: Option<AnyWindowHandle>,
     strip: Option<AnyWindowHandle>,
     /// The Linux side of the process list, while it is open.
     guests: Option<Box<dyn GuestWatch>>,
     /// Whether the window has been visible yet.
     shown: bool,
+    /// Started in the tray, and not opened since.
+    waiting_in_tray: bool,
     starts_with_windows: bool,
     tray: Option<Box<dyn Tray>>,
     watcher: Watcher,
@@ -84,6 +90,17 @@ pub struct Os {
     pub autostart: Box<dyn Autostart>,
     /// `None` where there is no such thing as WSL.
     pub guests: Option<Box<dyn Guests>>,
+    pub words: Words,
+}
+
+/// Texts that differ between systems.
+pub struct Words {
+    pub start_at_login: &'static str,
+    /// What [`Snapshot::commit`] measures: a short name, and a warning when it runs out.
+    pub commit: &'static str,
+    pub commit_full: &'static str,
+    /// The same as the title of its alert.
+    pub commit_over: &'static str,
 }
 
 /// Everything the window needs from start-up.
@@ -103,7 +120,8 @@ pub struct Setup {
 }
 
 impl Vitals {
-    pub fn new(setup: Setup, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Starts without a window. [`Vitals::begin`] opens what the settings ask for.
+    pub fn new(setup: Setup, cx: &mut Context<Self>) -> Self {
         let rx = setup.samples;
         cx.spawn(async move |this, cx| {
             while let Ok(snap) = rx.recv().await {
@@ -115,38 +133,25 @@ impl Vitals {
         .detach();
         let (tray, commands) = setup.tray.unzip();
         if let Some(commands) = commands {
-            cx.spawn_in(window, async move |this, cx| {
+            cx.spawn(async move |this, cx| {
                 while let Ok(c) = commands.recv().await {
-                    if this.update_in(cx, |v, window, cx| v.on_command(c, window, cx)).is_err() {
+                    if this.update(cx, |v, cx| v.on_command(c, cx)).is_err() {
                         break;
                     }
                 }
             })
             .detach();
         }
-        cx.observe_window_bounds(window, |this, window, _| this.remember_bounds(window)).detach();
         let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |v, cx| {
-                v.remember_bounds(window);
-                v.on_close(window, cx)
-            })
-            .unwrap_or(true)
-        });
-        let desktop = setup.os.desktop.clone();
-        desktop.prepare(window);
-        desktop.restore_placement(window, setup.settings.window);
-        // Without a tray icon there would be no way to bring a hidden window back.
-        if setup.settings.compact {
-            cx.defer_in(window, |this, window, cx| this.open_strip(window, cx));
-        } else if !setup.start_hidden || tray.is_none() {
-            cx.defer_in(window, |this, window, _| this.show(window));
-        }
-        if setup.settings.pinned {
-            desktop.set_topmost(window, true);
-        }
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        cx.on_window_closed(move |cx, id| {
+            let _ = this.update(cx, |v, cx| {
+                // Closed by the system rather than by us. The strip comes and goes by itself.
+                if v.main.is_some_and(|m| m.window_id() == id) {
+                    v.quit(cx);
+                }
+            });
+        })
+        .detach();
         Self {
             control: setup.control,
             os: setup.os,
@@ -169,16 +174,87 @@ impl Vitals {
             dot_hover: None,
             dot_area: Default::default(),
             confirm_unload: None,
-            main: window.window_handle(),
+            main: None,
             strip: None,
             guests: None,
             shown: false,
+            waiting_in_tray: setup.start_hidden,
             starts_with_windows: false,
             tray,
             watcher: Watcher::default(),
             started: std::time::Instant::now(),
-            focus,
+            focus: cx.focus_handle(),
         }
+    }
+
+    /// Opens the first window, or none when starting in the tray.
+    pub fn begin(&mut self, cx: &mut Context<Self>) {
+        self.waiting_in_tray &= self.tray.is_some() && !self.settings.compact;
+        // Where windows can be hidden, the main one always exists and `attach` decides what shows.
+        if self.os.desktop.can_hide() || !(self.settings.compact || self.waiting_in_tray) {
+            self.open_main(cx);
+        } else if self.settings.compact {
+            self.open_strip(cx);
+        }
+    }
+
+    fn open_main(&mut self, cx: &mut Context<Self>) {
+        let desktop = self.os.desktop.clone();
+        let options = WindowOptions {
+            // Where it can be hidden, the view moves it to its last position first, then shows it.
+            show: !desktop.can_hide(),
+            window_bounds: desktop.opening_bounds(self.settings.window, self.settings.maximized),
+            window_min_size: Some(size(px(440.), px(360.))),
+            app_id: Some("vitals".into()),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Vitals".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+        let vitals = cx.entity();
+        let opening = cx.open_window(options, move |window, cx| {
+            vitals.update(cx, |v, cx| v.attach(window, cx));
+            vitals
+        });
+        cx.spawn(async move |_, _| {
+            opening.await.expect("open window");
+        })
+        .detach();
+    }
+
+    /// Connects this view to a main window that has just been made.
+    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Asked for twice in a row. The first one stays.
+        if self.main.is_some() {
+            window.defer(cx, |window, _| window.remove_window());
+            return;
+        }
+        self.main = Some(window.window_handle());
+        cx.observe_window_bounds(window, |this, window, _| this.remember_bounds(window)).detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |v, cx| {
+                v.remember_bounds(window);
+                v.on_close(window, cx)
+            })
+            .unwrap_or(true)
+        });
+        let desktop = self.os.desktop.clone();
+        desktop.prepare(window);
+        desktop.restore_placement(window, self.settings.window);
+        if !desktop.can_hide() {
+            self.shown = true;
+        } else if self.settings.compact {
+            cx.spawn(async |this, cx| this.update(cx, |v, cx| v.open_strip(cx))).detach();
+        } else if !self.waiting_in_tray {
+            cx.spawn(async |this, cx| this.update(cx, |v, cx| v.show_main(cx))).detach();
+        }
+        if self.settings.pinned {
+            desktop.set_topmost(window, true);
+        }
+        window.focus(&self.focus, cx);
     }
 
     fn on_sample(&mut self, s: Snapshot, cx: &mut Context<Self>) {
@@ -193,7 +269,19 @@ impl Vitals {
         self.check_alerts();
         self.update_tray();
         self.save_settings();
+        // The icon can take a while after signing in. Without one, only the window is left.
+        if self.waiting_in_tray && self.started.elapsed().as_secs_f64() > TRAY_WAIT_S {
+            self.waiting_in_tray = false;
+            if !self.has_icon() {
+                self.show_main(cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// Whether there is an icon to come back from once no window is open.
+    fn has_icon(&self) -> bool {
+        self.tray.as_ref().is_some_and(|t| t.visible())
     }
 
     fn check_alerts(&mut self) {
@@ -256,20 +344,44 @@ impl Vitals {
         }
     }
 
-    fn show(&mut self, window: &mut Window) {
+    /// Brings up the main window, opening it if necessary.
+    fn show_main(&mut self, cx: &mut Context<Self>) {
+        self.waiting_in_tray = false;
+        let Some(main) = self.main else { return self.open_main(cx) };
         let maximize = !self.shown && self.settings.maximized;
         self.shown = true;
-        self.os.desktop.reveal(window, maximize);
+        let desktop = self.os.desktop.clone();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, _| desktop.reveal(window, maximize));
+        });
     }
 
-    fn on_command(&mut self, c: TrayCommand, window: &mut Window, cx: &mut Context<Self>) {
+    /// Hides the main window, or closes it where hiding isn't possible.
+    fn put_away(&mut self, cx: &mut Context<Self>) {
+        let desktop = self.os.desktop.clone();
+        let hide = desktop.can_hide();
+        let main = if hide { self.main } else { self.main.take() };
+        let Some(main) = main else { return };
+        // Deferred, because this may be running inside one of that window's own events.
+        cx.defer(move |cx| {
+            let _ =
+                main.update(
+                    cx,
+                    |_, window, _| {
+                        if hide { desktop.hide(window) } else { window.remove_window() }
+                    },
+                );
+        });
+    }
+
+    fn on_command(&mut self, c: TrayCommand, cx: &mut Context<Self>) {
         match c {
             TrayCommand::Show => {
                 self.close_strip(cx);
-                self.show(window);
+                self.show_main(cx);
             }
             TrayCommand::Compact if self.settings.compact => self.close_strip(cx),
-            TrayCommand::Compact => self.open_strip(window, cx),
+            TrayCommand::Compact => self.open_strip(cx),
             TrayCommand::Pause => self.toggle_pause(cx),
             TrayCommand::Quit => self.quit(cx),
         }
@@ -277,22 +389,29 @@ impl Vitals {
 
     /// Whether the window may really close. In tray mode it only hides.
     fn on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(t) = self.tray.as_ref().filter(|_| self.settings.close_to_tray) else {
+        if !self.settings.close_to_tray || !self.has_icon() {
             self.quit(cx);
             return true;
-        };
+        }
         if !self.settings.tray_hint_shown {
             self.settings.tray_hint_shown = true;
-            t.notify(
-                "Vitals is still running",
-                "Click its icon next to the clock to open it, or right-click to quit.",
-            );
+            if let Some(t) = &self.tray {
+                t.notify(
+                    "Vitals is still running",
+                    "Click its icon next to the clock to open it, or right-click to quit.",
+                );
+            }
         }
         self.settings_open = false;
         self.guests = None;
         self.save_settings();
-        self.os.desktop.hide(window);
-        false
+        if self.os.desktop.can_hide() {
+            self.os.desktop.hide(window);
+            return false;
+        }
+        // Forgotten first, so that its closing doesn't end the program.
+        self.main = None;
+        true
     }
 
     fn quit(&mut self, cx: &mut Context<Self>) {
@@ -324,6 +443,9 @@ impl Vitals {
     }
 
     fn toggle_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.os.desktop.can_pin() {
+            return;
+        }
         self.settings.pinned = !self.settings.pinned;
         self.os.desktop.set_topmost(window, self.settings.pinned);
         cx.notify();
@@ -344,7 +466,7 @@ impl Vitals {
             "g" => self.set_sort(Sort::Gpu, cx),
             "v" => self.set_sort(Sort::Vram, cx),
             "s" => self.toggle_settings(cx),
-            "k" => self.open_strip(window, cx),
+            "k" => self.open_strip(cx),
             "l" => self.set_range(Range::Live, cx),
             "h" => self.set_range(Range::Hour, cx),
             "d" => self.set_range(Range::Day, cx),
@@ -367,7 +489,10 @@ impl Vitals {
     fn lm_usage(&self) -> Proc {
         let mut out = Proc::default();
         for p in &self.snap.procs {
-            if matches!(p.name.as_str(), "LM Studio" | "llama-server" | "lms") {
+            if matches!(
+                p.name.as_str(),
+                "LM Studio" | "lm-studio" | "llmster" | "llama-server" | "lms"
+            ) {
                 out.cpu += p.cpu;
                 out.vram += p.vram;
                 out.shared_gpu += p.shared_gpu;
@@ -388,21 +513,32 @@ impl Vitals {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
         });
         let paused = self.control.paused.load(Ordering::Relaxed);
-        let control = |area, glyph: &'static str, hover: u32| {
+        let frame = self.os.desktop.frame(window);
+        let control = |area, shape: Shape, hover: u32| {
             div()
+                .id(("window-control", shape as usize))
                 .w(px(44.))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family("Segoe Fluent Icons")
-                .text_size(px(10.))
-                .text_color(rgb(INK2))
-                .hover(move |s| s.bg(rgb(hover)).text_color(rgb(INK)))
+                .hover(move |s| s.bg(rgb(hover)))
                 .window_control_area(area)
-                .child(glyph)
+                .child(icon(shape, INK))
+                .when(frame == Frame::Own, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| match area {
+                        WindowControlArea::Min => window.minimize_window(),
+                        WindowControlArea::Max => window.zoom_window(),
+                        _ => {
+                            this.remember_bounds(window);
+                            if this.on_close(window, cx) {
+                                window.remove_window();
+                            }
+                        }
+                    }))
+                })
         };
-        let max_glyph = if window.is_maximized() { "\u{E923}" } else { "\u{E922}" };
+        let max = if window.is_maximized() { Shape::Restore } else { Shape::Maximize };
         div()
             .h(px(40.))
             .flex_none()
@@ -418,7 +554,19 @@ impl Vitals {
                     .items_center()
                     .gap(px(10.))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Vitals"))
+                    .when(frame == Frame::Own, |d| {
+                        d.on_mouse_down(MouseButton::Left, |e, window, _| {
+                            if e.click_count == 2 {
+                                window.zoom_window()
+                            } else {
+                                window.start_window_move()
+                            }
+                        })
+                    })
+                    // The system's own title bar already says it.
+                    .when(frame != Frame::System, |d| {
+                        d.child(div().font_weight(FontWeight::SEMIBOLD).child("Vitals"))
+                    })
                     .when(wide, |d| {
                         d.child(
                             div()
@@ -449,13 +597,15 @@ impl Vitals {
                         d.child(
                             button("Compact", false)
                                 .id("compact")
-                                .on_click(cx.listener(|this, _, w, cx| this.open_strip(w, cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.open_strip(cx))),
                         )
-                        .child(
-                            button("On top", self.settings.pinned)
-                                .id("pin")
-                                .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
-                        )
+                        .when(self.os.desktop.can_pin(), |d| {
+                            d.child(
+                                button("On top", self.settings.pinned)
+                                    .id("pin")
+                                    .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
+                            )
+                        })
                     })
                     .child(
                         button("Settings", self.settings_open)
@@ -463,9 +613,11 @@ impl Vitals {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
                     ),
             )
-            .child(control(WindowControlArea::Min, "\u{E921}", 0x2a2e36))
-            .child(control(WindowControlArea::Max, max_glyph, 0x2a2e36))
-            .child(control(WindowControlArea::Close, "\u{E8BB}", 0xc42b1c))
+            .when(frame != Frame::System, |d| {
+                d.child(control(WindowControlArea::Min, Shape::Minimize, 0x2a2e36))
+                    .child(control(WindowControlArea::Max, max, 0x2a2e36))
+                    .child(control(WindowControlArea::Close, Shape::Close, 0xc42b1c))
+            })
     }
 
     fn cpu(&mut self, cx: &mut Context<Self>) -> Div {
@@ -500,10 +652,10 @@ impl Vitals {
         let alert = if p >= 90.0 {
             Some(pill(WARN, "Nearly full"))
         } else {
-            (pct(s.commit, s.commit_limit) >= 95.0).then(|| pill(WARN, "Commit nearly full"))
+            (pct(s.commit, s.commit_limit) >= 95.0).then(|| pill(WARN, self.os.words.commit_full))
         };
         let foot = facts([
-            ("Committed", format!("{} / {}", gb_n(s.commit), gb(s.commit_limit))),
+            (self.os.words.commit, format!("{} / {}", gb_n(s.commit), gb(s.commit_limit))),
             ("Cached", gb(s.mem_cached)),
         ]);
         let plot = self.plot(ChartId::Mem, &[("", MEM, BLUE)], Scale::percent(), percent, cx);
@@ -512,16 +664,25 @@ impl Vitals {
 
     fn gpu(&mut self, cx: &mut Context<Self>) -> Div {
         let Some(g) = self.snap.gpu.clone() else {
-            return card("GPU", None).child(empty("No NVIDIA GPU found."));
+            return card("GPU", None).child(empty("No supported GPU found."));
         };
         let alert = if g.temp >= 85 {
             Some(pill(CRIT, "Hot"))
         } else {
             g.limited_by.map(|why| pill(WARN, why))
         };
-        let head = headline(format!("{:.0}", g.util), "%", format!("{}  ·  {} °C", g.name, g.temp));
+        // A card that is asleep doesn't say how warm it is.
+        let about =
+            if g.temp > 0 { format!("{}  ·  {} °C", g.name, g.temp) } else { g.name.clone() };
+        let head = headline(format!("{:.0}", g.util), "%", about);
+        // Built-in GPUs have no limit of their own.
+        let power = if g.watts_limit > 0.0 {
+            format!("{:.0} / {:.0} W", g.watts, g.watts_limit)
+        } else {
+            format!("{:.0} W", g.watts)
+        };
         let foot = facts([
-            ("Power", format!("{:.0} / {:.0} W", g.watts, g.watts_limit)),
+            ("Power", power),
             ("Clock", format!("{} MHz", thousands(g.core_mhz as u64))),
             ("Fan", g.fan.map_or("n/a".into(), |f| format!("{f}%"))),
         ]);
@@ -531,7 +692,7 @@ impl Vitals {
 
     fn vram(&mut self, cx: &mut Context<Self>) -> Div {
         let Some(g) = self.snap.gpu.clone() else {
-            return card("VRAM", None).child(empty("No NVIDIA GPU found."));
+            return card("VRAM", None).child(empty("No supported GPU found."));
         };
         let p = pct(g.vram_used, g.vram_total);
         let lm = self.lm_usage().vram.min(g.vram_used);
@@ -554,9 +715,14 @@ impl Vitals {
             .gap_x(px(12.))
             .text_size(px(12.))
             .child(key(BLUE, "LM Studio", gb(lm)))
-            .child(key(0x6b7280, "Other", gb(g.vram_used - lm)));
+            .child(key(0x6b7280, "Other", gb(g.vram_used - lm)))
+            .when_some(g.reserved, |d, r| {
+                d.child(
+                    div().text_color(rgb(INK2)).child(format!("{} set aside, rest is RAM", gb(r))),
+                )
+            });
         let plot = self.plot(ChartId::Vram, &[("", VRAM, BLUE)], Scale::percent(), percent, cx);
-        card("VRAM", alert)
+        card(if g.reserved.is_some() { "GPU memory" } else { "VRAM" }, alert)
             .child(headline(format!("{p:.0}"), "%", used))
             .child(plot)
             .child(bar)
@@ -767,6 +933,32 @@ impl Vitals {
     }
 }
 
+/// Invisible handles along the edges, for a window the system doesn't resize by itself.
+fn resize_edges() -> Vec<Div> {
+    use ResizeEdge::*;
+    let (thin, long) = (px(5.), px(14.));
+    let edge = |edge: ResizeEdge, cursor: CursorStyle| {
+        div()
+            .absolute()
+            .cursor(cursor)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, window, _| window.start_window_resize(edge))
+    };
+    let (ns, ew) = (CursorStyle::ResizeUpDown, CursorStyle::ResizeLeftRight);
+    let (down, up) = (CursorStyle::ResizeUpLeftDownRight, CursorStyle::ResizeUpRightDownLeft);
+    vec![
+        edge(Top, ns).top_0().left(long).right(long).h(thin),
+        edge(Bottom, ns).bottom_0().left(long).right(long).h(thin),
+        edge(Left, ew).left_0().top(long).bottom(long).w(thin),
+        edge(Right, ew).right_0().top(long).bottom(long).w(thin),
+        // Last, so the corners win where they overlap the title bar.
+        edge(TopLeft, down).top_0().left_0().size(thin * 2.),
+        edge(TopRight, up).top_0().right_0().size(thin * 2.),
+        edge(BottomLeft, up).bottom_0().left_0().size(thin * 2.),
+        edge(BottomRight, down).bottom_0().right_0().size(thin * 2.),
+    ]
+}
+
 fn list_note(text: String) -> Div {
     div().py(px(3.)).text_size(px(12.)).text_color(rgb(INK2)).child(text)
 }
@@ -820,7 +1012,7 @@ impl Render for Vitals {
             .flex_col()
             .bg(rgb(PAGE))
             .text_color(rgb(INK))
-            .font_family("Segoe UI")
+            .font_family(self.os.desktop.font())
             .text_size(px(13.))
             .line_height(relative(1.35))
             .child(self.titlebar(window, cx))
@@ -840,5 +1032,8 @@ impl Render for Vitals {
                     .child(bottom),
             )
             .when(self.settings_open, |d| d.child(self.settings_panel(window, cx)))
+            .when(self.os.desktop.frame(window) == Frame::Own && !window.is_maximized(), |d| {
+                d.children(resize_edges())
+            })
     }
 }

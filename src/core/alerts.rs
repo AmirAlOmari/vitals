@@ -213,7 +213,7 @@ fn describe(rule: Rule, at: f64, r: &Readings) -> Alert {
         Rule::Commit => (
             "Memory is almost used up",
             format!(
-                "Programs have reserved {} of {}. New ones may fail or crash. {most}",
+                "{} of {} is taken. Programs may fail or crash. {most}",
                 gb(r.commit),
                 gb(r.commit_limit)
             ),

@@ -1,7 +1,7 @@
 //! Window handling that GPUI doesn't cover.
 
-use crate::ui::desktop::Desktop;
-use gpui::Window;
+use crate::ui::desktop::{Desktop, Frame};
+use gpui::{Window, WindowBounds, WindowKind};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -9,6 +9,31 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub struct WindowsDesktop;
 
 impl Desktop for WindowsDesktop {
+    fn can_hide(&self) -> bool {
+        true
+    }
+
+    fn can_pin(&self) -> bool {
+        true
+    }
+
+    fn frame(&self, _: &Window) -> Frame {
+        Frame::Marked
+    }
+
+    fn font(&self) -> &'static str {
+        "Segoe UI"
+    }
+
+    /// The window opens hidden and `restore_placement` moves it.
+    fn opening_bounds(&self, _: Option<[i32; 4]>, _: bool) -> Option<WindowBounds> {
+        None
+    }
+
+    fn strip_kinds(&self) -> Vec<WindowKind> {
+        vec![WindowKind::PopUp]
+    }
+
     fn prepare(&self, window: &Window) {
         if let Some(h) = hwnd(window) {
             super::tray::set_window_icon(h);

@@ -17,9 +17,9 @@ pub struct Strip {
 
 impl Vitals {
     /// Swaps the main window for the strip.
-    pub fn open_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.remember_bounds(window);
-        self.os.desktop.hide(window);
+    pub fn open_strip(&mut self, cx: &mut Context<Self>) {
+        self.waiting_in_tray = false;
+        self.put_away(cx);
         self.settings_open = false;
         self.settings.compact = true;
         if self.strip.is_some() {
@@ -27,12 +27,13 @@ impl Vitals {
         }
         let width = if self.snap.gpu.is_some() || self.snap.cores.is_empty() { 650. } else { 420. };
         let area = size(px(width), px(HEIGHT));
-        let options = WindowOptions {
+        let options = move |kind| WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), area))),
             titlebar: None,
             focus: false,
             show: false,
-            kind: WindowKind::PopUp,
+            kind,
+            app_id: Some("vitals".into()),
             is_resizable: false,
             is_minimizable: false,
             ..Default::default()
@@ -40,7 +41,7 @@ impl Vitals {
         let vitals = cx.entity();
         let place = self.settings.strip_at;
         let desktop = self.os.desktop.clone();
-        let opening = cx.open_window(options, move |window, cx| {
+        let build = move |window: &mut Window, cx: &mut App| {
             cx.new(|cx| {
                 cx.observe(&vitals, |_, _, cx| cx.notify()).detach();
                 cx.observe_window_bounds(window, |this: &mut Strip, window, cx| {
@@ -52,9 +53,16 @@ impl Vitals {
                 .detach();
                 Strip { vitals, areas: Default::default() }
             })
-        });
+        };
         cx.spawn(async move |this, cx| {
-            let handle = opening.await;
+            let mut handle = Err(anyhow::anyhow!("no kind of window to try"));
+            for kind in desktop.strip_kinds() {
+                let build = build.clone();
+                handle = cx.update(|cx| cx.open_window(options(kind), build)).await;
+                if handle.is_ok() {
+                    break;
+                }
+            }
             if let Ok(h) = &handle {
                 let size = [width, HEIGHT];
                 if let Ok(put) = h.update(cx, |_, w, _| desktop.strip_placer(w, place, size)) {
@@ -69,7 +77,10 @@ impl Vitals {
                         v.close_strip(cx);
                     }
                 }
-                Err(_) => v.settings.compact = false,
+                Err(_) => {
+                    v.settings.compact = false;
+                    v.show_main(cx);
+                }
             });
         })
         .detach();
@@ -93,16 +104,13 @@ impl Strip {
     fn leave(&self, show_main: bool, cx: &mut Context<Self>) {
         let vitals = self.vitals.clone();
         cx.defer(move |cx| {
-            let main = vitals.read(cx).main;
-            let _ = main.update(cx, |_, window, cx| {
-                vitals.update(cx, |v, cx| {
-                    v.close_strip(cx);
-                    // Without a tray icon the main window is the only way back.
-                    if show_main || v.tray.is_none() {
-                        v.show(window);
-                    }
-                    v.save_settings();
-                });
+            vitals.update(cx, |v, cx| {
+                v.close_strip(cx);
+                // Without a tray icon the main window is the only way back.
+                if show_main || !v.has_icon() {
+                    v.show_main(cx);
+                }
+                v.save_settings();
             });
         });
     }
@@ -168,7 +176,7 @@ impl Render for Strip {
             }
             None => item("Net", 118.).child(rate(v.time.last(DOWN).max(v.time.last(UP)))),
         });
-        let glyph = |id: &'static str, glyph: &'static str, main: bool| {
+        let glyph = |id: &'static str, shape: Shape, main: bool| {
             div()
                 .id(id)
                 .size(px(24.))
@@ -178,11 +186,8 @@ impl Render for Strip {
                 .justify_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .font_family("Segoe Fluent Icons")
-                .text_size(px(10.))
-                .text_color(rgb(INK3))
-                .hover(|s| s.bg(rgb(0x2b2f38)).text_color(rgb(INK)))
-                .child(glyph)
+                .hover(|s| s.bg(rgb(0x2b2f38)))
+                .child(icon(shape, INK2))
                 .on_click(cx.listener(move |this, _, _, cx| this.leave(main, cx)))
         };
         div()
@@ -193,7 +198,7 @@ impl Render for Strip {
             .border_1()
             .border_color(rgb(0x363b45))
             .text_color(rgb(INK))
-            .font_family("Segoe UI")
+            .font_family(v.os.desktop.font())
             .text_size(px(12.))
             .child(
                 div()
@@ -205,9 +210,14 @@ impl Render for Strip {
                     .items_center()
                     .overflow_hidden()
                     .window_control_area(WindowControlArea::Drag)
+                    .when(!v.os.desktop.can_hide(), |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_move()
+                        })
+                    })
                     .children(items),
             )
-            .child(glyph("strip-open", "\u{E740}", true))
-            .child(div().pr(px(6.)).child(glyph("strip-close", "\u{E8BB}", false)))
+            .child(glyph("strip-open", Shape::Expand, true))
+            .child(div().pr(px(6.)).child(glyph("strip-close", Shape::Close, false)))
     }
 }

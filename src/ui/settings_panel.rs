@@ -2,7 +2,7 @@
 
 use super::Vitals;
 use super::widgets::*;
-use crate::core::alerts::RULES;
+use crate::core::alerts::{RULES, Rule};
 use gpui::prelude::*;
 use gpui::*;
 use std::sync::atomic::Ordering;
@@ -127,7 +127,10 @@ impl Vitals {
                     .min_w_0()
                     .truncate()
                     .text_color(rgb(if limit.on { INK } else { INK3 }))
-                    .child(info.title),
+                    .child(match info.rule {
+                        Rule::Commit => self.os.words.commit_over,
+                        _ => info.title,
+                    }),
             )
             .when(limit.on, |d| {
                 d.child(
@@ -182,19 +185,19 @@ impl Vitals {
             .border_color(rgb(0x363b45))
             .shadow_lg()
             .child(line("Update every", None).child(div().flex().gap(px(2.)).children(speeds)))
-            .child(
-                line("Keep on top", None).child(
-                    switch(s.pinned)
-                        .id("s-pin")
-                        .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
-                ),
-            )
+            .when(self.os.desktop.can_pin(), |d| {
+                d.child(
+                    line("Keep on top", None).child(
+                        switch(s.pinned)
+                            .id("s-pin")
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
+                    ),
+                )
+            })
             .child(
                 line(
                     "Alerts",
-                    Some(
-                        "Windows notifications when a limit is passed. Click a number to type one.",
-                    ),
+                    Some("Notifications when a limit is passed. Click a number to type one."),
                 )
                 .child(
                     div()
@@ -233,15 +236,16 @@ impl Vitals {
                         },
                     ))),
             )
-            .child(line("Start with Windows", Some("Opens in the tray when you sign in")).child(
-                switch(self.starts_with_windows).id("s-startup").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.os.autostart.set(!this.starts_with_windows);
-                        this.starts_with_windows = this.os.autostart.enabled();
-                        cx.notify();
-                    },
-                )),
-            ))
+            .child(
+                line(self.os.words.start_at_login, Some("Opens in the tray when you sign in"))
+                    .child(switch(self.starts_with_windows).id("s-startup").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.os.autostart.set(!this.starts_with_windows);
+                            this.starts_with_windows = this.os.autostart.enabled();
+                            cx.notify();
+                        },
+                    ))),
+            )
             .child(
                 line("LM Studio token stats", Some("Uses about 210 MB while a model is loaded"))
                     .child(

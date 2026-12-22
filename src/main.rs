@@ -67,19 +67,9 @@ fn main() {
         .expect("start sampler thread");
     let _ = control.sampler.set(thread.thread().clone());
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        let tray = os::tray(&data_dir);
-        let options = WindowOptions {
-            // The view moves it to its last position first, then shows it.
-            show: false,
-            window_min_size: Some(size(px(440.), px(360.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Vitals".into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            ..Default::default()
-        };
+    // Vitals decides itself when to end, because it can run without any window.
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx: &mut App| {
         let setup = ui::Setup {
             os: os::os(),
             control,
@@ -88,26 +78,18 @@ fn main() {
             settings,
             store,
             history,
-            tray,
+            tray: os::tray(&data_dir),
             start_hidden,
         };
-        let window =
-            cx.open_window(options, |window, cx| cx.new(|cx| ui::Vitals::new(setup, window, cx)));
-        cx.spawn(async move |cx| {
-            let main = window.await.expect("open window").window_id();
-            // The compact strip comes and goes without ending the program.
-            cx.update(|cx| {
-                let quit = move |cx: &mut App, id| {
-                    if id == main {
-                        cx.quit()
-                    }
-                };
-                cx.on_window_closed(quit).detach();
-            });
-        })
-        .detach();
+        let vitals = cx.new(|cx| ui::Vitals::new(setup, cx));
+        vitals.update(cx, |v, cx| v.begin(cx));
+        // Kept alive here for as long as the program runs, whether or not a window shows it.
+        cx.set_global(KeepAlive(vitals));
     });
 }
+
+struct KeepAlive(#[allow(dead_code)] Entity<ui::Vitals>);
+impl Global for KeepAlive {}
 
 fn sample_loop(control: &Control, tx: &async_channel::Sender<Snapshot>) {
     let mut monitor = os::monitor();

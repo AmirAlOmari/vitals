@@ -403,7 +403,7 @@ impl Vitals {
             div()
                 .text_size(px(12.))
                 .text_color(rgb(INK2))
-                .child("Windows doesn't record which program used the network. This is what else was busy.")
+                .child("The system doesn't record which program used the network. This is what else was busy.")
         });
         card("Busiest programs", Some(div().child(back)))
             .child(div().child(format!("Busiest {what} {}", moment(d.t, &*self.os.time))))

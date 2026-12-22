@@ -2,6 +2,7 @@
 //!
 //! It runs on its own thread with a hidden window, so it keeps working whatever the main window does.
 
+use crate::adapters::icon;
 use crate::core::ports::{Tray, TrayCommand as Command, TrayHandle};
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
@@ -84,6 +85,10 @@ impl TrayIcon {
 }
 
 impl Tray for TrayIcon {
+    fn visible(&self) -> bool {
+        true
+    }
+
     fn notify(&self, title: &str, body: &str) {
         self.update(|s| s.notes.push((title.into(), body.into())));
     }
@@ -296,30 +301,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     }
 }
 
-/// Three rising bars on a dark tile, as 32×32 BGRA.
-fn icon_pixels() -> Vec<u8> {
-    let mut px = vec![0u8; 32 * 32 * 4];
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            // Rounded corners, radius 6.
-            let (dx, dy) = ((6 - x).max(x - 25).max(0), (6 - y).max(y - 25).max(0));
-            if dx * dx + dy * dy > 40 {
-                continue;
-            }
-            let bar = [(6, 18), (13, 12), (20, 6)]
-                .iter()
-                .any(|&(left, top)| (left..left + 6).contains(&x) && (top..26).contains(&y));
-            let [r, g, b] = if bar { [0x5a, 0xa2, 0xf5] } else { [0x1d, 0x20, 0x27] };
-            let i = (y * 32 + x) as usize * 4;
-            px[i..i + 4].copy_from_slice(&[b, g, r, 255]);
-        }
-    }
-    px
-}
-
 unsafe fn make_icon() -> HICON {
     unsafe {
-        let color = CreateBitmap(32, 32, 1, 32, Some(icon_pixels().as_ptr() as *const _));
+        let bgra: Vec<[u8; 4]> = icon::pixels().iter().map(|&[r, g, b, a]| [b, g, r, a]).collect();
+        let color = CreateBitmap(32, 32, 1, 32, Some(bgra.as_ptr() as *const _));
         let mask = CreateBitmap(32, 32, 1, 1, Some([0u8; 128].as_ptr() as *const _));
         let info =
             ICONINFO { fIcon: true.into(), hbmColor: color, hbmMask: mask, ..Default::default() };

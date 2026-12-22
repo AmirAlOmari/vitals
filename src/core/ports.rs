@@ -88,8 +88,10 @@ pub trait GuestWatch {
     fn latest(&self) -> GuestReading;
 }
 
-/// The icon in the notification area.
+/// The icon in the notification area, and notifications.
 pub trait Tray {
+    /// Whether the icon is really there. Some desktops have no place for one.
+    fn visible(&self) -> bool;
     fn notify(&self, title: &str, body: &str);
     /// `tip` is the text shown when the pointer rests on the icon.
     fn set_status(&self, tip: String, paused: bool, compact: bool);

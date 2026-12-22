@@ -140,6 +140,50 @@ pub fn button(label: &'static str, on: bool) -> Div {
         .child(label)
 }
 
+/// Small window buttons, drawn because icon fonts differ between systems.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shape {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+    Expand,
+}
+
+pub fn icon(shape: Shape, color: u32) -> impl IntoElement {
+    // Strokes on a 10 by 10 grid.
+    let lines: &'static [&'static [(f32, f32)]] = match shape {
+        Shape::Minimize => &[&[(0., 5.), (10., 5.)]],
+        Shape::Maximize => &[&[(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5), (0.5, 0.5)]],
+        Shape::Restore => &[
+            &[(0.5, 2.5), (7.5, 2.5), (7.5, 9.5), (0.5, 9.5), (0.5, 2.5)],
+            &[(2.5, 2.5), (2.5, 0.5), (9.5, 0.5), (9.5, 7.5), (7.5, 7.5)],
+        ],
+        Shape::Close => &[&[(0.5, 0.5), (9.5, 9.5)], &[(9.5, 0.5), (0.5, 9.5)]],
+        Shape::Expand => &[
+            &[(5.5, 0.5), (9.5, 0.5), (9.5, 4.5)],
+            &[(9.5, 0.5), (0.5, 9.5)],
+            &[(0.5, 5.5), (0.5, 9.5), (4.5, 9.5)],
+        ],
+    };
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            for line in lines {
+                let mut p = PathBuilder::stroke(px(1.));
+                for (i, &(x, y)) in line.iter().enumerate() {
+                    let q = b.origin + point(px(x), px(y));
+                    if i == 0 { p.move_to(q) } else { p.line_to(q) }
+                }
+                if let Ok(p) = p.build() {
+                    window.paint_path(p, rgb(color));
+                }
+            }
+        },
+    )
+    .size(px(10.))
+}
+
 pub fn empty(text: impl Into<SharedString>) -> Div {
     div()
         .flex_1()

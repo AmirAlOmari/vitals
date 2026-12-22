@@ -13,6 +13,8 @@ pub struct Snapshot {
     pub mem_used: u64,
     pub mem_total: u64,
     pub mem_cached: u64,
+    /// What programs were promised, in RAM and the page file. Linux promises far more than it has,
+    /// so there it is what programs really hold in RAM and swap.
     pub commit: u64,
     pub commit_limit: u64,
     pub disks: Vec<Disk>,
@@ -61,6 +63,9 @@ pub struct Gpu {
     pub watts_limit: f32,
     pub core_mhz: u32,
     pub fan: Option<u32>,
+    /// Only for GPUs that borrow the computer's RAM (APUs): the part set aside for them at boot.
+    /// `vram_used` and `vram_total` then count that part and the borrowed RAM together.
+    pub reserved: Option<u64>,
     pub limited_by: Option<&'static str>,
 }
 
