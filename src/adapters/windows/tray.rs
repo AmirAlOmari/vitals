@@ -2,6 +2,7 @@
 //!
 //! It runs on its own thread with a hidden window, so it keeps working whatever the main window does.
 
+use crate::core::ports::{Tray, TrayCommand as Command, TrayHandle};
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -13,14 +14,6 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Command {
-    Show,
-    Compact,
-    Pause,
-    Quit,
-}
-
 #[derive(Default)]
 struct Shared {
     tip: String,
@@ -30,7 +23,7 @@ struct Shared {
     notes: Vec<(String, String)>,
 }
 
-pub struct Tray {
+struct TrayIcon {
     hwnd: isize,
     shared: Arc<Mutex<Shared>>,
 }
@@ -68,32 +61,34 @@ pub fn show_existing(name: &str) {
     }
 }
 
-impl Tray {
-    pub fn start(name: String) -> Option<(Self, async_channel::Receiver<Command>)> {
-        let (send, commands) = async_channel::unbounded();
-        let (ready, hwnd) = std::sync::mpsc::channel();
-        let shared: Arc<Mutex<Shared>> = Arc::default();
-        let s = shared.clone();
-        std::thread::Builder::new()
-            .name("tray".into())
-            .spawn(move || run(&name, s, send, ready))
-            .ok()?;
-        let hwnd = hwnd.recv().ok()?;
-        Some((Self { hwnd, shared }, commands))
-    }
+/// `name` identifies this copy of Vitals. `None` when there is no notification area.
+pub fn start(name: String) -> Option<TrayHandle> {
+    let (send, commands) = async_channel::unbounded();
+    let (ready, hwnd) = std::sync::mpsc::channel();
+    let shared: Arc<Mutex<Shared>> = Arc::default();
+    let s = shared.clone();
+    std::thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || run(&name, s, send, ready))
+        .ok()?;
+    let hwnd = hwnd.recv().ok()?;
+    Some((Box::new(TrayIcon { hwnd, shared }), commands))
+}
 
+impl TrayIcon {
     fn update(&self, f: impl FnOnce(&mut Shared)) {
         f(&mut self.shared.lock().unwrap());
         let h = HWND(self.hwnd as *mut _);
         let _ = unsafe { PostMessageW(Some(h), ON_UPDATE, WPARAM(0), LPARAM(0)) };
     }
+}
 
-    pub fn notify(&self, title: impl Into<String>, body: impl Into<String>) {
+impl Tray for TrayIcon {
+    fn notify(&self, title: &str, body: &str) {
         self.update(|s| s.notes.push((title.into(), body.into())));
     }
 
-    /// The text shown when the pointer rests on the icon.
-    pub fn set_status(&self, tip: String, paused: bool, compact: bool) {
+    fn set_status(&self, tip: String, paused: bool, compact: bool) {
         let same = {
             let s = self.shared.lock().unwrap();
             s.tip == tip && s.paused == paused && s.compact == compact
@@ -109,7 +104,7 @@ impl Tray {
     }
 
     /// Takes the icon away at once instead of leaving a dead one until the pointer crosses it.
-    pub fn remove(&self) {
+    fn remove(&self) {
         let h = HWND(self.hwnd as *mut _);
         unsafe { SendMessageW(h, WM_CLOSE, None, None) };
     }
@@ -136,8 +131,18 @@ fn run(
         LOCAL.set(Some(Local { shared, send, icon, taskbar_created }));
         // Not a message-only window: those don't get Explorer's restart broadcast.
         let Ok(h) = CreateWindowExW(
-            WINDOW_EX_STYLE(0), &class, w!("Vitals"), WS_POPUP, 0, 0, 0, 0, None, None,
-            Some(module.into()), None,
+            WINDOW_EX_STYLE(0),
+            &class,
+            w!("Vitals"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(module.into()),
+            None,
         ) else {
             return;
         };
@@ -243,7 +248,8 @@ unsafe fn menu(h: HWND, x: i32, y: i32) {
         let _ = AppendMenuW(m, MF_STRING, 3, w!("Quit"));
         // Without this the menu stays open when the user clicks elsewhere.
         let _ = SetForegroundWindow(h);
-        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, None, h, None);
+        let picked =
+            TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, None, h, None);
         let _ = DestroyMenu(m);
         match picked.0 {
             1 => send(Command::Show),
@@ -277,7 +283,8 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_DESTROY => PostQuitMessage(0),
             _ => {
                 let restarted = LOCAL.with(|l| {
-                    l.try_borrow().is_ok_and(|l| l.as_ref().is_some_and(|l| l.taskbar_created == msg))
+                    l.try_borrow()
+                        .is_ok_and(|l| l.as_ref().is_some_and(|l| l.taskbar_created == msg))
                 });
                 if restarted {
                     add_icon(h);

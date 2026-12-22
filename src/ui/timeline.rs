@@ -1,15 +1,15 @@
 //! The charts' data over time: the live window, saved history, and what caused a peak.
 
+use super::chart::{self, Marks, POINTS, Ring, Series};
 use super::widgets::*;
 use super::{ChartId, Vitals};
-use crate::chart::{self, Marks, POINTS, Ring, Series};
-use crate::history::{self, Causes, METRICS, Store, Values, View};
-use crate::sys::Snapshot;
-use crate::win;
+use crate::core::history::{self, Causes, METRICS, Store, Values, View};
+use crate::core::model::{Proc, Snapshot};
+use crate::core::now;
+use crate::core::ports::{HistoryLog, LocalTime};
 use gpui::prelude::*;
 use gpui::*;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 
 /// Positions in [`Values`].
 pub const CPU: usize = 0;
@@ -46,10 +46,6 @@ impl Range {
 
 const SLOTS: usize = 240;
 
-pub fn now() -> f64 {
-    crate::lm::now_ms() as f64 / 1000.0
-}
-
 pub struct Timeline {
     pub range: Range,
     live: [Ring; METRICS],
@@ -70,12 +66,12 @@ pub struct Detail {
 }
 
 impl Timeline {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(log: Box<dyn HistoryLog>) -> Self {
         Self {
             range: Range::Live,
             live: Default::default(),
             moments: VecDeque::new(),
-            store: Store::open(dir, now() as u32),
+            store: Store::new(log, now() as u32),
             view: View::default(),
             view_end: 0,
         }
@@ -96,11 +92,15 @@ impl Timeline {
 
         let store = &mut self.store;
         let ids: Vec<u16> = s.procs.iter().map(|p| store.intern(&p.name)).collect();
-        let top = |f: fn(&crate::sys::Proc) -> f32| {
-            history::top(s.procs.iter().zip(&ids).map(|(p, id)| (*id, f(p))))
-        };
-        let causes =
-            [top(|p| p.cpu), top(|p| p.mem as f32), top(|p| p.gpu), top(|p| p.vram as f32), top(|p| p.io)];
+        let top =
+            |f: fn(&Proc) -> f32| history::top(s.procs.iter().zip(&ids).map(|(p, id)| (*id, f(p))));
+        let causes = [
+            top(|p| p.cpu),
+            top(|p| p.mem as f32),
+            top(|p| p.gpu),
+            top(|p| p.vram as f32),
+            top(|p| p.io),
+        ];
 
         let t = now();
         self.live.iter_mut().zip(v).for_each(|(ring, v)| ring.push(v));
@@ -234,7 +234,7 @@ impl Vitals {
                     Some(if name.is_empty() { text } else { format!("{name} {text}") })
                 })
                 .collect();
-            let when = when(t.time_at(back, interval), t.range);
+            let when = when(t.time_at(back, interval), t.range, &*self.os.time);
             (!values.is_empty()).then(|| format!("{}  ·  {when}", values.join("  ")))
         });
 
@@ -315,8 +315,8 @@ impl Vitals {
         let at = |back| t.time_at(back, interval);
         let label = |time: f64| match t.range {
             Range::Live => short_age(now() - time),
-            Range::Hour | Range::Day => win::clock(time, false),
-            Range::Week => win::weekday(time),
+            Range::Hour | Range::Day => self.os.time.clock(time, false),
+            Range::Week => self.os.time.weekday(time),
         };
         let last = t.slots() - 1;
         [label(at(last)), label(at(last / 2)), "now".into()]
@@ -331,23 +331,22 @@ impl Vitals {
             self.detail = None;
             return;
         }
-        self.detail = if t.range == Range::Live {
-            let i = t.moments.len().checked_sub(back + 1);
-            i.map(|i| Detail { chart, t: t.moments[i].0, peak: false, causes: t.moments[i].1 })
-        } else {
-            // Of two lines, the higher one is what drew the click.
-            let i = t.slots() - 1 - back;
-            let high = |m: &&usize| Some(t.view.max[**m][i]).filter(|v| v.is_finite()).unwrap_or(-1.0);
-            let metric = metrics.iter().max_by(|a, b| high(a).total_cmp(&high(b)));
-            let slot = t.range.span() / SLOTS as u32;
-            let from = t.view_end - (back as u32 + 1) * slot;
-            metric.and_then(|&m| t.store.peak(m, from, from + slot)).map(|(time, causes)| Detail {
-                chart,
-                t: time as f64,
-                peak: true,
-                causes,
-            })
-        };
+        self.detail =
+            if t.range == Range::Live {
+                let i = t.moments.len().checked_sub(back + 1);
+                i.map(|i| Detail { chart, t: t.moments[i].0, peak: false, causes: t.moments[i].1 })
+            } else {
+                // Of two lines, the higher one is what drew the click.
+                let i = t.slots() - 1 - back;
+                let high =
+                    |m: &&usize| Some(t.view.max[**m][i]).filter(|v| v.is_finite()).unwrap_or(-1.0);
+                let metric = metrics.iter().max_by(|a, b| high(a).total_cmp(&high(b)));
+                let slot = t.range.span() / SLOTS as u32;
+                let from = t.view_end - (back as u32 + 1) * slot;
+                metric
+                    .and_then(|&m| t.store.peak(m, from, from + slot))
+                    .map(|(time, causes)| Detail { chart, t: time as f64, peak: true, causes })
+            };
     }
 
     /// Takes the place of the process list while a moment is selected.
@@ -407,7 +406,7 @@ impl Vitals {
                 .child("Windows doesn't record which program used the network. This is what else was busy.")
         });
         card("Busiest programs", Some(div().child(back)))
-            .child(div().child(format!("Busiest {what} {}", moment(d.t))))
+            .child(div().child(format!("Busiest {what} {}", moment(d.t, &*self.os.time))))
             .children(note)
             .child(
                 div()
@@ -438,21 +437,21 @@ fn row_ink(label: String, value: String) -> Div {
 }
 
 /// A point in time, as precisely as the range can tell.
-fn when(t: f64, range: Range) -> String {
+fn when(t: f64, range: Range, time: &dyn LocalTime) -> String {
     match range {
         Range::Live => {
             let age = (now() - t).max(0.0);
             if age < 1.5 { "now".into() } else { format!("{age:.0}s ago") }
         }
-        Range::Hour => win::clock(t, true),
-        Range::Day => win::clock(t, false),
-        Range::Week => format!("{} {}", win::weekday(t), win::clock(t, false)),
+        Range::Hour => time.clock(t, true),
+        Range::Day => time.clock(t, false),
+        Range::Week => format!("{} {}", time.weekday(t), time.clock(t, false)),
     }
 }
 
-fn moment(t: f64) -> String {
-    let clock = win::clock(t, true);
-    if now() - t > 20.0 * 3600.0 { format!("{clock} on {}", win::weekday(t)) } else { clock }
+fn moment(t: f64, time: &dyn LocalTime) -> String {
+    let clock = time.clock(t, true);
+    if now() - t > 20.0 * 3600.0 { format!("{clock} on {}", time.weekday(t)) } else { clock }
 }
 
 fn short_age(s: f64) -> String {

@@ -3,39 +3,37 @@
 //! Asking takes a command inside each running distribution, which also keeps WSL from going to
 //! sleep, so this only runs while the breakdown is on screen.
 
+use super::process::quiet;
+use crate::core::model::{LinuxGuests, LinuxProc};
+use crate::core::ports::{GuestReading, GuestWatch, Guests};
 use std::collections::HashMap;
-use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Breakdown {
-    /// Memory the Linux side can use at most, and how it is used.
-    pub total: u64,
-    pub programs: u64,
-    pub cache: u64,
-    /// Biggest programs first.
-    pub procs: Vec<LinuxProc>,
-}
+pub struct Wsl;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LinuxProc {
-    pub distro: String,
-    pub name: String,
-    pub count: u32,
-    pub mem: u64,
-    /// Percent of the whole CPU. Unknown until the second reading.
-    pub cpu: Option<f32>,
-}
+impl Guests for Wsl {
+    fn is_host_process(&self, name: &str) -> bool {
+        matches!(name, "vmmemWSL" | "vmmem")
+    }
 
-pub type Shown = Option<Result<Breakdown, String>>;
+    fn watch(&self, cores: usize) -> Box<dyn GuestWatch> {
+        Box::new(Watch::start(cores))
+    }
+}
 
 /// Keeps reading until dropped.
-pub struct Watch {
-    pub state: Arc<Mutex<Shown>>,
+struct Watch {
+    state: Arc<Mutex<GuestReading>>,
     stop: Arc<AtomicBool>,
+}
+
+impl GuestWatch for Watch {
+    fn latest(&self) -> GuestReading {
+        self.state.lock().unwrap().clone()
+    }
 }
 
 impl Drop for Watch {
@@ -47,7 +45,7 @@ impl Drop for Watch {
 const EVERY: Duration = Duration::from_secs(4);
 
 impl Watch {
-    pub fn start(cores: usize) -> Self {
+    fn start(cores: usize) -> Self {
         let watch = Self { state: Arc::default(), stop: Arc::default() };
         let (state, stop) = (watch.state.clone(), watch.stop.clone());
         std::thread::spawn(move || {
@@ -71,7 +69,7 @@ impl Watch {
 
 type Ticks = HashMap<(String, u32), u64>;
 
-fn read(ticks: &mut Ticks, dt: Option<f32>, cores: usize) -> Result<Breakdown, String> {
+fn read(ticks: &mut Ticks, dt: Option<f32>, cores: usize) -> Result<LinuxGuests, String> {
     let names = run(&["--list", "--running", "--quiet"])?;
     let distros: Vec<&str> = names.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if distros.is_empty() {
@@ -81,7 +79,7 @@ fn read(ticks: &mut Ticks, dt: Option<f32>, cores: usize) -> Result<Breakdown, S
     const SCRIPT: &str = "cat /proc/meminfo; echo ---; \
         cat /proc/[0-9]*/stat 2>/dev/null; echo ---; \
         grep -hE '^(Name|Pid|RssAnon):' /proc/[0-9]*/status 2>/dev/null; true";
-    let mut out = Breakdown::default();
+    let mut out = LinuxGuests::default();
     let mut now = Ticks::new();
     let mut error = None;
     for d in distros {
@@ -105,7 +103,7 @@ fn parse(
     now: &mut Ticks,
     dt: Option<f32>,
     cores: usize,
-    out: &mut Breakdown,
+    out: &mut LinuxGuests,
 ) {
     let mut parts = text.split("---\n");
     let (info, stat, status) =
@@ -164,14 +162,12 @@ fn parse(
 }
 
 fn run(args: &[&str]) -> Result<String, String> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut child = Command::new("wsl.exe")
+    let mut child = quiet(&mut Command::new("wsl.exe"))
         .args(args)
         .env("WSL_UTF8", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Can't run wsl.exe: {e}"))?;
     // Read on another thread, so a stuck command can be given up on.
@@ -203,7 +199,7 @@ mod tests {
 
     #[test]
     fn splits_memory_and_groups_programs() {
-        let mut out = Breakdown::default();
+        let mut out = LinuxGuests::default();
         let mut now = Ticks::new();
         let before = Ticks::from([(("X".to_string(), 7), 100)]);
         parse("X", TEXT, &before, &mut now, Some(2.0), 4, &mut out);

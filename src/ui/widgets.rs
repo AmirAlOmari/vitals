@@ -19,7 +19,6 @@ pub const GOOD: u32 = 0x0aac23;
 pub const WARN: u32 = 0xfbb315;
 pub const CRIT: u32 = 0xdc3c3d;
 
-
 pub fn card(title: &'static str, right: Option<Div>) -> Div {
     div()
         .min_w_0()
@@ -120,9 +119,12 @@ pub fn pill(color: u32, label: impl Into<SharedString>) -> Div {
 }
 
 pub fn meter(fraction: f32, color: u32) -> Div {
-    div().h(px(5.)).w_full().rounded(px(3.)).bg(rgb(TRACK)).child(
-        div().h_full().rounded(px(3.)).bg(rgb(color)).w(relative(fraction.clamp(0.0, 1.0))),
-    )
+    div()
+        .h(px(5.))
+        .w_full()
+        .rounded(px(3.))
+        .bg(rgb(TRACK))
+        .child(div().h_full().rounded(px(3.)).bg(rgb(color)).w(relative(fraction.clamp(0.0, 1.0))))
 }
 
 pub fn button(label: &'static str, on: bool) -> Div {
@@ -171,7 +173,8 @@ impl Scale {
             .find(|(unit, _)| v / unit <= 1000.0)
             .unwrap_or((1073741824.0, "GB/s"));
         let top = round_top(v / unit);
-        let ticks = [format!("{} {name}", tick(top)), format!("{} {name}", tick(top / 2.0)), "0".into()];
+        let ticks =
+            [format!("{} {name}", tick(top)), format!("{} {name}", tick(top / 2.0)), "0".into()];
         Self { max: top * unit, ticks, width: px(60.) }
     }
 

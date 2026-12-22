@@ -1,10 +1,11 @@
 //! The card with LM Studio's requests, a comparison of models, and speed by prompt length.
 
 use super::Vitals;
+use super::chart::{self, Dot};
 use super::widgets::*;
-use crate::chart::{self, Dot};
-use crate::lm::{self, Link, Phase};
-use crate::requests::{Request, Summary, compare, model_key};
+use crate::core::lm::{Link, Phase};
+use crate::core::now;
+use crate::core::requests::{Request, Summary, compare, model_key};
 use gpui::prelude::*;
 use gpui::*;
 use std::sync::atomic::Ordering;
@@ -24,11 +25,13 @@ impl Vitals {
             (LmTab::Speed, "Speed by length"),
         ]
         .map(|(tab, label)| {
-            button(label, self.lm_tab == tab).id(label).on_click(cx.listener(move |this, _, _, cx| {
-                this.lm_tab = tab;
-                this.dot_hover = None;
-                cx.notify();
-            }))
+            button(label, self.lm_tab == tab).id(label).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.lm_tab = tab;
+                    this.dot_hover = None;
+                    cx.notify();
+                },
+            ))
         });
         let title = if roomy { "LM Studio history" } else { "History" };
         let card = card(title, Some(div().flex().gap(px(2.)).children(tabs)));
@@ -123,16 +126,16 @@ impl Vitals {
         }));
         if lines.is_empty() {
             return card.child(empty(match (&lm.link, &lm.catalog_error) {
-                (Link::Offline | Link::Connecting, _) => "LM Studio's local server isn't running.".into(),
+                (Link::Offline | Link::Connecting, _) => {
+                    "LM Studio's local server isn't running.".into()
+                }
                 (_, Some(e)) => format!("Can't list the models. {e}."),
                 _ => "No models on disk.".to_string(),
             }));
         }
         let speed = |l: &Line| l.stats.and_then(|s| s.tps).unwrap_or(-1.0);
         // Loaded models stay in place: a row that jumps could put another button under the pointer.
-        lines.sort_by(|a, b| {
-            b.on_disk.cmp(&a.on_disk).then(speed(b).total_cmp(&speed(a)))
-        });
+        lines.sort_by(|a, b| b.on_disk.cmp(&a.on_disk).then(speed(b).total_cmp(&speed(a))));
 
         let header = table_row()
             .text_color(rgb(INK3))
@@ -145,7 +148,9 @@ impl Vitals {
         let rows = lines.into_iter().map(|l| {
             let number = |v: Option<String>| {
                 let known = v.is_some();
-                cell().text_color(rgb(if known { INK } else { INK3 })).child(v.unwrap_or("–".into()))
+                cell()
+                    .text_color(rgb(if known { INK } else { INK3 }))
+                    .child(v.unwrap_or("–".into()))
             };
             let s = l.stats;
             table_row()
@@ -163,13 +168,18 @@ impl Vitals {
                                 .when(l.instance.is_some(), |d| d.child(dot(GOOD))),
                         )
                         .child(
-                            div().truncate().text_size(px(11.)).text_color(rgb(INK2)).child(l.about),
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(INK2))
+                                .child(l.about),
                         ),
                 )
                 .child(number(s.and_then(|s| s.tps).map(|v| format!("{v:.1}"))))
                 .when(roomy, |d| {
                     d.child(
-                        number(s.and_then(|s| s.prompt_tps).map(|v| thousands(v as u64))).w(px(90.)),
+                        number(s.and_then(|s| s.prompt_tps).map(|v| thousands(v as u64)))
+                            .w(px(90.)),
                     )
                     .child(number(s.map(|s| thousands(s.requests as u64))))
                 })
@@ -193,7 +203,12 @@ impl Vitals {
         card.child(header).child(scroll("model-list").children(rows)).children(problem)
     }
 
-    fn load_button(&self, key: &str, instance: Option<&String>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn load_button(
+        &self,
+        key: &str,
+        instance: Option<&String>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let id = SharedString::from(format!("load-{key}"));
         if let Some((model, load)) = &self.lm.action {
             // One at a time. LM Studio can't cancel a load through this API.
@@ -238,20 +253,20 @@ impl Vitals {
     fn change_model(&mut self, key: String, instance: Option<String>, cx: &mut Context<Self>) {
         // Shown at once, before the thread gets going.
         self.lm.action = Some((key.clone(), instance.is_none()));
-        let shared = self.lm_shared.clone();
-        shared.lock().unwrap().action = self.lm.action.clone();
+        let models = self.models.clone();
+        models.state().lock().unwrap().action = self.lm.action.clone();
         let (tx, rx) = async_channel::bounded::<()>(1);
         std::thread::spawn(move || {
             let load = instance.is_none();
             let target = instance.unwrap_or_else(|| key.clone());
-            lm::change(&shared, key, &target, load);
+            models.change(key, &target, load);
             let _ = tx.send_blocking(());
         });
         // Updates are paused sometimes, so don't wait for the next one.
         cx.spawn(async move |this, cx| {
             let _ = rx.recv().await;
             let _ = this.update(cx, |this, cx| {
-                this.lm = this.lm_shared.lock().unwrap().clone();
+                this.lm = this.models.state().lock().unwrap().clone();
                 cx.notify();
             });
         })
@@ -286,7 +301,11 @@ impl Vitals {
             .map(|r| Dot {
                 x: ((r.length as f32).log2() - lo as f32) / (hi - lo) as f32,
                 y: r.tps / scale.max,
-                color: if model_key(&r.model) == focus { rgba(0x3987e5d0) } else { rgba(0x8b93a166) },
+                color: if model_key(&r.model) == focus {
+                    rgba(0x3987e5d0)
+                } else {
+                    rgba(0x8b93a166)
+                },
             })
             .collect();
         let hovered = self.dot_hover.filter(|i| *i < dots.len());
@@ -348,35 +367,37 @@ impl Vitals {
         let ticks = [lo, (lo + hi) / 2, hi].map(|p| tokens(1u64 << p));
         let width = scale.width;
         let caption = tip.unwrap_or("Reply speed in tok/s, by prompt length in tokens".into());
-        card.child(div().flex_none().flex().flex_wrap().gap(px(4.)).text_size(px(12.)).children(chips))
-            .child(
-                div()
-                    .flex_none()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(if hovered.is_some() { INK } else { INK2 }))
-                    .child(caption),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(60.))
-                    .pt(px(4.))
-                    .flex()
-                    .flex_col()
-                    .child(div().flex_1().min_h_0().flex().child(scale.labels()).child(plot))
-                    .child(
-                        div()
-                            .ml(width)
-                            .pt(px(3.))
-                            .flex_none()
-                            .flex()
-                            .justify_between()
-                            .text_size(px(10.))
-                            .text_color(rgb(INK2))
-                            .children(ticks),
-                    ),
-            )
+        card.child(
+            div().flex_none().flex().flex_wrap().gap(px(4.)).text_size(px(12.)).children(chips),
+        )
+        .child(
+            div()
+                .flex_none()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(rgb(if hovered.is_some() { INK } else { INK2 }))
+                .child(caption),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(60.))
+                .pt(px(4.))
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().flex().child(scale.labels()).child(plot))
+                .child(
+                    div()
+                        .ml(width)
+                        .pt(px(3.))
+                        .flex_none()
+                        .flex()
+                        .justify_between()
+                        .text_size(px(10.))
+                        .text_color(rgb(INK2))
+                        .children(ticks),
+                ),
+        )
     }
 }
 
@@ -385,7 +406,7 @@ fn scroll(id: &'static str) -> Stateful<Div> {
 }
 
 fn age(r: &Request) -> String {
-    ago((lm::now_ms() as f64 / 1000.0 - r.at).max(0.0) as u64)
+    ago((now() - r.at).max(0.0) as u64)
 }
 
 /// Powers of two around all lengths, with a whole one in the middle.

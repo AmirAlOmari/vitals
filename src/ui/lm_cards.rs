@@ -1,11 +1,12 @@
 //! The LM Studio card.
 
 use super::Vitals;
+use super::chart;
 use super::widgets::*;
-use crate::chart;
-use crate::lm::{self, Link, Phase};
-use crate::requests::{Request, model_key};
-use crate::sys::Proc;
+use crate::core::lm::{self, Link, Phase};
+use crate::core::model::Proc;
+use crate::core::now;
+use crate::core::requests::{Request, model_key};
 use gpui::prelude::*;
 use gpui::*;
 use std::sync::atomic::Ordering;
@@ -26,9 +27,9 @@ impl Vitals {
             (_, Some(Phase::Generating)) => pill(GOOD, "Generating"),
         };
         let on = self.control.token_stats.load(Ordering::Relaxed);
-        let toggle = button("Token stats", on).id("token-stats").on_click(cx.listener(
-            |this, _, _, cx| this.toggle_token_stats(cx),
-        ));
+        let toggle = button("Token stats", on)
+            .id("token-stats")
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_token_stats(cx)));
         let right = div().flex().items_center().gap(px(8.)).child(status).child(toggle);
         let card = card("LM Studio", Some(right));
         if lm.link == Link::Offline {
@@ -42,13 +43,10 @@ impl Vitals {
         };
 
         let unload = m.unload_at.map(|t| {
-            format!("unloads in {}", duration(t.saturating_sub(lm::now_ms()) / 1000))
+            format!("unloads in {}", duration((t as f64 / 1000.0 - now()).max(0.0) as u64))
         });
-        let mut about: Vec<String> = [&m.params, &m.quant]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect();
+        let mut about: Vec<String> =
+            [&m.params, &m.quant].into_iter().filter(|s| !s.is_empty()).cloned().collect();
         about.push(gb(m.size));
         if m.phase == Phase::Idle {
             about.extend(unload);
@@ -70,7 +68,11 @@ impl Vitals {
                     .child(if m.name.is_empty() { m.id.clone() } else { m.name.clone() }),
             )
             .child(
-                div().truncate().text_size(px(12.)).text_color(rgb(INK2)).child(about.join("  ·  ")),
+                div()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK2))
+                    .child(about.join("  ·  ")),
             );
 
         let own = |r: &&Request| model_key(&r.model) == model_key(&m.id);
@@ -98,7 +100,8 @@ impl Vitals {
             .child(stat("Tokens written", thousands(lm.total_tokens), ""));
 
         let speeds: Vec<f32> = {
-            let mut v: Vec<_> = lm.requests.iter().rev().filter(own).take(40).map(|r| r.tps).collect();
+            let mut v: Vec<_> =
+                lm.requests.iter().rev().filter(own).take(40).map(|r| r.tps).collect();
             v.reverse();
             v
         };
@@ -110,18 +113,19 @@ impl Vitals {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(row("Speed by request".into(), if best > 0.0 { format!("best {best:.0} tok/s") } else { String::new() }))
-            .child(
-                div().flex_1().min_h(px(38.)).py(px(4.)).flex().child(scale.labels()).child(
-                    div().flex_1().min_w_0().child(chart::columns(
-                        speeds,
-                        40,
-                        scale.max,
-                        rgb(BLUE),
-                        rgb(GRID),
-                    )),
-                ),
-            );
+            .child(row(
+                "Speed by request".into(),
+                if best > 0.0 { format!("best {best:.0} tok/s") } else { String::new() },
+            ))
+            .child(div().flex_1().min_h(px(38.)).py(px(4.)).flex().child(scale.labels()).child(
+                div().flex_1().min_w_0().child(chart::columns(
+                    speeds,
+                    40,
+                    scale.max,
+                    rgb(BLUE),
+                    rgb(GRID),
+                )),
+            ));
 
         let used = lm.context_used.get(&m.id).copied();
         let usage = self.lm_usage();
@@ -193,7 +197,10 @@ impl Vitals {
         if let Some(r) = last.filter(|r| r.tps > 0.0 && r.tps < best * 0.5) {
             return Some((
                 WARN,
-                format!("The last reply ran at {:.0} tok/s; the best recently was {best:.0}.", r.tps),
+                format!(
+                    "The last reply ran at {:.0} tok/s; the best recently was {best:.0}.",
+                    r.tps
+                ),
             ));
         }
         (!self.lm.engine.is_empty()).then(|| (INK3, format!("Engine: {}", self.lm.engine)))

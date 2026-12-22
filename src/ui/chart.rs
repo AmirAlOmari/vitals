@@ -97,12 +97,20 @@ pub fn lines(
                     }
                     if !s.peaks.is_empty() {
                         let top = run.clone().map(|i| at(i, s.peaks[i].max(s.values[i])));
-                        polygon(top.chain(line.iter().rev().copied()), Rgba { a: 0.28, ..s.color }, window);
+                        polygon(
+                            top.chain(line.iter().rev().copied()),
+                            Rgba { a: 0.28, ..s.color },
+                            window,
+                        );
                     }
                     if n == 0 {
                         let (first, last) = (line[0].x, line[line.len() - 1].x);
                         let floor = [point(last, b.bottom()), point(first, b.bottom())];
-                        polygon(line.iter().copied().chain(floor), Rgba { a: 0.12, ..s.color }, window);
+                        polygon(
+                            line.iter().copied().chain(floor),
+                            Rgba { a: 0.12, ..s.color },
+                            window,
+                        );
                     }
                     let mut p = PathBuilder::stroke(px(1.75));
                     p.move_to(line[0]);
@@ -157,7 +165,13 @@ fn runs(values: &[f32]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// One column per value, newest at the right, `slots` wide.
-pub fn columns(values: Vec<f32>, slots: usize, max: f32, color: Rgba, grid: Rgba) -> impl IntoElement {
+pub fn columns(
+    values: Vec<f32>,
+    slots: usize,
+    max: f32,
+    color: Rgba,
+    grid: Rgba,
+) -> impl IntoElement {
     let max = max.max(f32::EPSILON);
     canvas(
         |_, _, _| (),
@@ -171,8 +185,11 @@ pub fn columns(values: Vec<f32>, slots: usize, max: f32, color: Rgba, grid: Rgba
                 let origin = point(b.left() + slot * (first + i) as f32, b.bottom() - h);
                 let r = px(3.).min(w / 2.).min(h);
                 window.paint_quad(
-                    fill(Bounds::new(origin, size(w, h)), color)
-                        .corner_radii(Corners { top_left: r, top_right: r, ..Default::default() }),
+                    fill(Bounds::new(origin, size(w, h)), color).corner_radii(Corners {
+                        top_left: r,
+                        top_right: r,
+                        ..Default::default()
+                    }),
                 );
             }
         },
@@ -191,7 +208,10 @@ pub struct Dot {
 fn dot_at(b: Bounds<Pixels>, d: &Dot) -> Point<Pixels> {
     // Inset, so dots at the edges stay whole.
     let r = px(4.);
-    point(b.left() + r + (b.size.width - r * 2.) * d.x, b.bottom() - r - (b.size.height - r * 2.) * d.y)
+    point(
+        b.left() + r + (b.size.width - r * 2.) * d.x,
+        b.bottom() - r - (b.size.height - r * 2.) * d.y,
+    )
 }
 
 /// The dot closest to the pointer, if one is near.
@@ -212,7 +232,8 @@ pub fn scatter(dots: Vec<Dot>, hover: Option<usize>, grid: Rgba, area: Area) -> 
             grid_lines(b, grid, window);
             let mut circle = |d: &Dot, r: Pixels, color: Rgba| {
                 let o = dot_at(b, d) - point(r, r);
-                window.paint_quad(fill(Bounds::new(o, size(r * 2., r * 2.)), color).corner_radii(r));
+                window
+                    .paint_quad(fill(Bounds::new(o, size(r * 2., r * 2.)), color).corner_radii(r));
             };
             for d in &dots {
                 circle(d, px(3.5), d.color);

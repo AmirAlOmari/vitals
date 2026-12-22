@@ -1,5 +1,7 @@
 //! The dashboard window.
 
+mod chart;
+pub mod desktop;
 mod lm_cards;
 mod lm_tabs;
 mod settings_panel;
@@ -7,22 +9,22 @@ mod strip;
 mod timeline;
 mod widgets;
 
-use crate::wsl;
-use crate::chart::Area;
-use crate::alerts::{Readings, Watcher};
-use crate::lm;
-use crate::settings::{Settings, Sort};
-use crate::sys::{Proc, Snapshot};
-use crate::tray::{Command, Tray};
-use crate::{Control, win};
+use crate::Control;
+use crate::core::alerts::{Readings, Watcher};
+use crate::core::lm;
+use crate::core::model::{Proc, Snapshot};
+use crate::core::ports::*;
+use crate::core::settings::{Settings, Sort};
+use chart::Area;
+use desktop::Desktop;
 use gpui::prelude::*;
 use gpui::*;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use lm_tabs::LmTab;
 use settings_panel::LimitEdit;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use timeline::*;
 use widgets::*;
 
@@ -38,7 +40,8 @@ enum ChartId {
 
 pub struct Vitals {
     control: Arc<Control>,
-    lm_shared: lm::Shared,
+    os: Os,
+    models: Arc<dyn ModelServer>,
     lm: lm::State,
     snap: Snapshot,
     time: Timeline,
@@ -51,7 +54,7 @@ pub struct Vitals {
     settings: Settings,
     /// What the settings file holds now.
     saved: Settings,
-    data_dir: PathBuf,
+    store: Box<dyn SettingsStore>,
     settings_open: bool,
     editing: Option<LimitEdit>,
     lm_tab: LmTab,
@@ -64,24 +67,38 @@ pub struct Vitals {
     main: AnyWindowHandle,
     strip: Option<AnyWindowHandle>,
     /// The Linux side of the process list, while it is open.
-    wsl: Option<wsl::Watch>,
+    guests: Option<Box<dyn GuestWatch>>,
     /// Whether the window has been visible yet.
     shown: bool,
     starts_with_windows: bool,
-    tray: Option<Tray>,
+    tray: Option<Box<dyn Tray>>,
     watcher: Watcher,
     started: std::time::Instant,
     focus: FocusHandle,
 }
 
+/// The operating system's side of the UI.
+pub struct Os {
+    pub desktop: Rc<dyn Desktop>,
+    pub time: Rc<dyn LocalTime>,
+    pub autostart: Box<dyn Autostart>,
+    /// `None` where there is no such thing as WSL.
+    pub guests: Option<Box<dyn Guests>>,
+}
+
 /// Everything the window needs from start-up.
+///
+/// PERF: the UI is meant to be one more adapter, but it reads [`Snapshot`] and [`lm::State`] as they
+/// are. Separate view models would copy every process and request once a second to end up the same.
 pub struct Setup {
     pub control: Arc<Control>,
-    pub lm: lm::Shared,
+    pub os: Os,
+    pub models: Arc<dyn ModelServer>,
     pub samples: async_channel::Receiver<Snapshot>,
     pub settings: Settings,
-    pub data_dir: PathBuf,
-    pub tray: Option<(Tray, async_channel::Receiver<Command>)>,
+    pub store: Box<dyn SettingsStore>,
+    pub history: Box<dyn HistoryLog>,
+    pub tray: Option<TrayHandle>,
     pub start_hidden: bool,
 }
 
@@ -116,10 +133,9 @@ impl Vitals {
             })
             .unwrap_or(true)
         });
-        if let Some(h) = win::hwnd(window) {
-            crate::tray::set_window_icon(h);
-        }
-        win::restore_placement(window, setup.settings.window);
+        let desktop = setup.os.desktop.clone();
+        desktop.prepare(window);
+        desktop.restore_placement(window, setup.settings.window);
         // Without a tray icon there would be no way to bring a hidden window back.
         if setup.settings.compact {
             cx.defer_in(window, |this, window, cx| this.open_strip(window, cx));
@@ -127,16 +143,17 @@ impl Vitals {
             cx.defer_in(window, |this, window, _| this.show(window));
         }
         if setup.settings.pinned {
-            win::set_topmost(window, true);
+            desktop.set_topmost(window, true);
         }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
             control: setup.control,
-            lm_shared: setup.lm,
+            os: setup.os,
+            models: setup.models,
             lm: Default::default(),
             snap: Default::default(),
-            time: Timeline::new(setup.data_dir.join("history")),
+            time: Timeline::new(setup.history),
             detail: None,
             net_total: (0.0, 0.0),
             last_sample: std::time::Instant::now(),
@@ -144,7 +161,7 @@ impl Vitals {
             hover: None,
             saved: setup.settings.clone(),
             settings: setup.settings,
-            data_dir: setup.data_dir,
+            store: setup.store,
             settings_open: false,
             editing: None,
             lm_tab: LmTab::Requests,
@@ -154,7 +171,7 @@ impl Vitals {
             confirm_unload: None,
             main: window.window_handle(),
             strip: None,
-            wsl: None,
+            guests: None,
             shown: false,
             starts_with_windows: false,
             tray,
@@ -172,7 +189,7 @@ impl Vitals {
         self.net_total.0 += down * dt;
         self.net_total.1 += up * dt;
         self.snap = s;
-        self.lm = self.lm_shared.lock().unwrap().clone();
+        self.lm = self.models.state().lock().unwrap().clone();
         self.check_alerts();
         self.update_tray();
         self.save_settings();
@@ -200,12 +217,12 @@ impl Vitals {
             vram_total: s.gpu.as_ref().map_or(0, |g| g.vram_total),
             spilled: self.lm_usage().shared_gpu,
             gpu_temp: s.gpu.as_ref().map_or(0, |g| g.temp),
-            volumes: s.volumes.iter().map(|v| (v.letter, v.free, v.total)).collect(),
+            volumes: s.volumes.iter().map(|v| (v.name.clone(), v.free, v.total)).collect(),
         };
         let now = self.started.elapsed().as_secs_f64();
         let alerts = self.watcher.check(now, &readings, &self.settings.limits);
         if let Some(t) = &self.tray {
-            alerts.into_iter().for_each(|a| t.notify(a.title, a.body));
+            alerts.into_iter().for_each(|a| t.notify(&a.title, &a.body));
         }
     }
 
@@ -223,7 +240,7 @@ impl Vitals {
     }
 
     fn save_settings(&mut self) {
-        if self.settings != self.saved && self.settings.save(&self.data_dir).is_ok() {
+        if self.settings != self.saved && self.store.save(&self.settings).is_ok() {
             self.saved = self.settings.clone();
         }
     }
@@ -233,7 +250,7 @@ impl Vitals {
         if !self.shown {
             return;
         }
-        if let Some((rect, maximized)) = win::placement(window) {
+        if let Some((rect, maximized)) = self.os.desktop.placement(window) {
             self.settings.window = Some(rect);
             self.settings.maximized = maximized;
         }
@@ -242,19 +259,19 @@ impl Vitals {
     fn show(&mut self, window: &mut Window) {
         let maximize = !self.shown && self.settings.maximized;
         self.shown = true;
-        win::reveal(window, maximize);
+        self.os.desktop.reveal(window, maximize);
     }
 
-    fn on_command(&mut self, c: Command, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_command(&mut self, c: TrayCommand, window: &mut Window, cx: &mut Context<Self>) {
         match c {
-            Command::Show => {
+            TrayCommand::Show => {
                 self.close_strip(cx);
                 self.show(window);
             }
-            Command::Compact if self.settings.compact => self.close_strip(cx),
-            Command::Compact => self.open_strip(window, cx),
-            Command::Pause => self.toggle_pause(cx),
-            Command::Quit => self.quit(cx),
+            TrayCommand::Compact if self.settings.compact => self.close_strip(cx),
+            TrayCommand::Compact => self.open_strip(window, cx),
+            TrayCommand::Pause => self.toggle_pause(cx),
+            TrayCommand::Quit => self.quit(cx),
         }
     }
 
@@ -272,9 +289,9 @@ impl Vitals {
             );
         }
         self.settings_open = false;
-        self.wsl = None;
+        self.guests = None;
         self.save_settings();
-        win::hide(window);
+        self.os.desktop.hide(window);
         false
     }
 
@@ -308,7 +325,7 @@ impl Vitals {
 
     fn toggle_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.settings.pinned = !self.settings.pinned;
-        win::set_topmost(window, self.settings.pinned);
+        self.os.desktop.set_topmost(window, self.settings.pinned);
         cx.notify();
     }
 
@@ -557,9 +574,10 @@ impl Vitals {
             .child(key(ORANGE, "Write", rate(t.last(WRITE))));
         let low = self.snap.volumes.iter().any(|v| ratio(v.free, v.total) < 0.05);
         let disks = self.snap.disks.iter().map(|d| {
-            let (n, letters) = d.name.split_once(' ').unwrap_or((&d.name, ""));
-            let name = if letters.is_empty() { format!("Disk {n}") } else { letters.to_string() };
-            row(format!("{name} activity"), format!("{:.0}% busy  ·  {:.1} ms", d.active, d.latency_ms))
+            row(
+                format!("{} activity", d.name),
+                format!("{:.0}% busy  ·  {:.1} ms", d.active, d.latency_ms),
+            )
         });
         let volumes = self.snap.volumes.iter().map(|v| {
             let used = 1.0 - ratio(v.free, v.total);
@@ -568,7 +586,7 @@ impl Vitals {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(row(format!("{}: space", v.letter), format!("{} free", gb(v.free))))
+                .child(row(format!("{} space", v.name), format!("{} free", gb(v.free))))
                 .child(meter(used, color))
         });
         let details = div()
@@ -580,10 +598,7 @@ impl Vitals {
             .children(volumes);
         let lines = [("Read", READ, BLUE), ("Write", WRITE, ORANGE)];
         let plot = self.plot(ChartId::Disk, &lines, scale, rate, cx);
-        card("Disk", low.then(|| pill(WARN, "Low space")))
-            .child(legend)
-            .child(plot)
-            .child(details)
+        card("Disk", low.then(|| pill(WARN, "Low space"))).child(legend).child(plot).child(details)
     }
 
     fn network(&mut self, cx: &mut Context<Self>) -> Div {
@@ -595,9 +610,11 @@ impl Vitals {
             .gap_x(px(14.))
             .child(key(BLUE, "Down", rate(t.last(DOWN))))
             .child(key(ORANGE, "Up", rate(t.last(UP))));
-        let links = self.snap.nets.iter().map(|n| {
-            row(n.name.clone(), format!("{} link", bits(n.link_bps)))
-        });
+        let links = self
+            .snap
+            .nets
+            .iter()
+            .map(|n| row(n.name.clone(), format!("{} link", bits(n.link_bps))));
         let details = div()
             .flex()
             .flex_col()
@@ -641,18 +658,17 @@ impl Vitals {
             .child(head("GPU", Sort::Gpu))
             .child(head("VRAM", Sort::Vram));
         let rows = procs.into_iter().take(40).flat_map(|p| {
-            let zero = |on: bool, s: String| {
-                cell().text_color(rgb(if on { INK } else { INK3 })).child(s)
-            };
+            let zero =
+                |on: bool, s: String| cell().text_color(rgb(if on { INK } else { INK3 })).child(s);
             // All of WSL is this one process, so it can be opened up.
-            let linux = matches!(p.name.as_str(), "vmmemWSL" | "vmmem");
-            let open = linux && self.wsl.is_some();
+            let linux = self.os.guests.as_ref().is_some_and(|g| g.is_host_process(&p.name));
+            let open = linux && self.guests.is_some();
             let row = table_row()
                 .id(SharedString::from(format!("process-{}", p.name)))
                 .when(linux, |d| {
                     d.cursor_pointer()
                         .hover(|s| s.bg(rgb(TRACK)))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_wsl(cx)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_guests(cx)))
                 })
                 .child(
                     name_cell()
@@ -663,15 +679,24 @@ impl Vitals {
                             d.child(div().text_color(rgb(INK3)).child(format!("×{}", p.count)))
                         })
                         .when(linux, |d| {
-                            let label = if open { "Linux programs ▴" } else { "Linux programs ▾" };
+                            let label =
+                                if open { "Linux programs ▴" } else { "Linux programs ▾" };
                             d.child(div().text_color(rgb(INK3)).child(label))
                         }),
                 )
                 .child(zero(p.cpu >= 0.05, format!("{:.1}%", p.cpu)))
                 .child(zero(true, bytes(p.mem as f64)))
-                .child(zero(p.gpu >= 0.5, if p.gpu >= 0.5 { format!("{:.0}%", p.gpu) } else { "–".into() }))
-                .child(zero(p.vram > 0, if p.vram > 0 { bytes(p.vram as f64) } else { "–".into() }));
-            [row.into_any_element()].into_iter().chain(open.then(|| self.wsl_rows().into_any_element()))
+                .child(zero(
+                    p.gpu >= 0.5,
+                    if p.gpu >= 0.5 { format!("{:.0}%", p.gpu) } else { "–".into() },
+                ))
+                .child(zero(
+                    p.vram > 0,
+                    if p.vram > 0 { bytes(p.vram as f64) } else { "–".into() },
+                ));
+            [row.into_any_element()]
+                .into_iter()
+                .chain(open.then(|| self.guest_rows().into_any_element()))
         });
         card("Processes", None).child(header).child(
             div()
@@ -685,15 +710,15 @@ impl Vitals {
         )
     }
 
-    fn toggle_wsl(&mut self, cx: &mut Context<Self>) {
-        self.wsl = match self.wsl.take() {
+    fn toggle_guests(&mut self, cx: &mut Context<Self>) {
+        self.guests = match self.guests.take() {
             Some(_) => None,
-            None => Some(wsl::Watch::start(self.snap.cores.len())),
+            None => self.os.guests.as_ref().map(|g| g.watch(self.snap.cores.len())),
         };
         cx.notify();
     }
 
-    fn wsl_rows(&self) -> Div {
+    fn guest_rows(&self) -> Div {
         let list = div()
             .flex_none()
             .ml(px(4.))
@@ -713,7 +738,7 @@ impl Vitals {
                 .child(cell())
         };
         let note = |text: String| list_note(text);
-        let state = self.wsl.as_ref().and_then(|w| w.state.lock().unwrap().clone());
+        let state = self.guests.as_ref().and_then(|w| w.latest());
         let b = match state {
             None => return list.child(note("Asking WSL…".into())),
             Some(Err(e)) => return list.child(note(e)),
@@ -775,8 +800,16 @@ impl Render for Vitals {
             .gap(px(10.))
             .when(cols == 4, |d| d.flex_1().min_h(px(200.)))
             .when(cols < 4, |d| d.flex_col().flex_none())
-            .child(self.processes(cx).when(cols < 4, |d| d.h(px(320.))).when(cols == 4, |d| d.flex_1()))
-            .child(self.lm_history(cols > 1, cx).when(cols < 4, |d| d.h(px(260.))).when(cols == 4, |d| d.flex_1()));
+            .child(
+                self.processes(cx)
+                    .when(cols < 4, |d| d.h(px(320.)))
+                    .when(cols == 4, |d| d.flex_1()),
+            )
+            .child(
+                self.lm_history(cols > 1, cx)
+                    .when(cols < 4, |d| d.h(px(260.)))
+                    .when(cols == 4, |d| d.flex_1()),
+            );
 
         div()
             .track_focus(&self.focus)

@@ -2,8 +2,7 @@
 
 use super::Vitals;
 use super::widgets::*;
-use crate::alerts::RULES;
-use crate::win;
+use crate::core::alerts::RULES;
 use gpui::prelude::*;
 use gpui::*;
 use std::sync::atomic::Ordering;
@@ -22,7 +21,7 @@ impl Vitals {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             // Can also be changed in Task Manager, so look again each time.
-            self.starts_with_windows = win::starts_with_windows();
+            self.starts_with_windows = self.os.autostart.enabled();
         }
         cx.notify();
     }
@@ -49,7 +48,11 @@ impl Vitals {
             "enter" | "tab" => self.finish_edit(),
             "escape" => self.editing = None,
             "backspace" | "delete" => {
-                if std::mem::take(&mut e.fresh) { e.text.clear() } else { _ = e.text.pop() }
+                if std::mem::take(&mut e.fresh) {
+                    e.text.clear()
+                } else {
+                    _ = e.text.pop()
+                }
             }
             "." | "," if e.fresh || !e.text.contains('.') => {
                 if std::mem::take(&mut e.fresh) {
@@ -78,7 +81,8 @@ impl Vitals {
                     let l = &mut this.settings.limits.0[i];
                     // Lands on whole steps even after an odd typed value.
                     let steps = l.at / info.step;
-                    let next = if by > 0.0 { (steps + 0.01).floor() } else { (steps - 0.01).ceil() };
+                    let next =
+                        if by > 0.0 { (steps + 0.01).floor() } else { (steps - 0.01).ceil() };
                     l.at = info.clamp((next + by) * info.step);
                     cx.notify();
                 },
@@ -101,11 +105,7 @@ impl Vitals {
             .border_color(rgb(if edit.is_some() { BLUE } else { 0x363b45 }))
             .text_size(px(12.))
             .cursor_text()
-            .child(
-                div()
-                    .when(edit.is_some_and(|e| e.fresh), |d| d.bg(rgb(0x2f5f9e)))
-                    .child(shown),
-            )
+            .child(div().when(edit.is_some_and(|e| e.fresh), |d| d.bg(rgb(0x2f5f9e))).child(shown))
             .when(edit.is_some_and(|e| !e.fresh), |d| {
                 d.child(div().w(px(1.)).h(px(13.)).bg(rgb(INK)))
             })
@@ -131,7 +131,12 @@ impl Vitals {
             )
             .when(limit.on, |d| {
                 d.child(
-                    div().flex().items_center().child(step("−", -1.0)).child(value).child(step("+", 1.0)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(step("−", -1.0))
+                        .child(value)
+                        .child(step("+", 1.0)),
                 )
             })
             .child(switch(limit.on).id(("limit-on", i)).on_click(cx.listener(
@@ -176,23 +181,34 @@ impl Vitals {
             .border_1()
             .border_color(rgb(0x363b45))
             .shadow_lg()
+            .child(line("Update every", None).child(div().flex().gap(px(2.)).children(speeds)))
             .child(
-                line("Update every", None).child(div().flex().gap(px(2.)).children(speeds)),
+                line("Keep on top", None).child(
+                    switch(s.pinned)
+                        .id("s-pin")
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_pin(w, cx))),
+                ),
             )
-            .child(line("Keep on top", None).child(switch(s.pinned).id("s-pin").on_click(
-                cx.listener(|this, _, w, cx| this.toggle_pin(w, cx)),
-            )))
             .child(
                 line(
                     "Alerts",
-                    Some("Windows notifications when a limit is passed. Click a number to type one."),
+                    Some(
+                        "Windows notifications when a limit is passed. Click a number to type one.",
+                    ),
                 )
-                .child(div().flex().items_center().gap(px(6.)).when(s.alerts, |d| d.child(test)).child(
-                    switch(s.alerts).id("s-alerts").on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.alerts ^= true;
-                        cx.notify();
-                    })),
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(s.alerts, |d| d.child(test))
+                        .child(switch(s.alerts).id("s-alerts").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.settings.alerts ^= true;
+                                cx.notify();
+                            },
+                        ))),
+                ),
             )
             .when(s.alerts, |d| {
                 let rows = (0..RULES.len()).map(|i| self.limit_row(i, cx));
@@ -209,30 +225,30 @@ impl Vitals {
                 )
             })
             .child(
-                line("Keep running when closed", Some("Stays in the tray, next to the clock")).child(
-                    switch(s.close_to_tray).id("s-tray").on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.close_to_tray ^= true;
-                        cx.notify();
-                    })),
-                ),
-            )
-            .child(
-                line("Start with Windows", Some("Opens in the tray when you sign in")).child(
-                    switch(self.starts_with_windows).id("s-startup").on_click(cx.listener(
+                line("Keep running when closed", Some("Stays in the tray, next to the clock"))
+                    .child(switch(s.close_to_tray).id("s-tray").on_click(cx.listener(
                         |this, _, _, cx| {
-                            win::set_starts_with_windows(!this.starts_with_windows);
-                            this.starts_with_windows = win::starts_with_windows();
+                            this.settings.close_to_tray ^= true;
                             cx.notify();
                         },
-                    )),
-                ),
+                    ))),
             )
+            .child(line("Start with Windows", Some("Opens in the tray when you sign in")).child(
+                switch(self.starts_with_windows).id("s-startup").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.os.autostart.set(!this.starts_with_windows);
+                        this.starts_with_windows = this.os.autostart.enabled();
+                        cx.notify();
+                    },
+                )),
+            ))
             .child(
-                line("LM Studio token stats", Some("Uses about 210 MB while a model is loaded")).child(
-                    switch(s.token_stats)
-                        .id("s-tokens")
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_token_stats(cx))),
-                ),
+                line("LM Studio token stats", Some("Uses about 210 MB while a model is loaded"))
+                    .child(
+                        switch(s.token_stats)
+                            .id("s-tokens")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_token_stats(cx))),
+                    ),
             );
         // Covers the window, so a click anywhere else closes the panel.
         div()

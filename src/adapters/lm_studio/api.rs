@@ -1,20 +1,10 @@
 //! LM Studio's REST API: the models on disk, and loading and unloading them.
 
+use crate::core::lm::Entry;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
-
-/// A model on disk.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Entry {
-    pub key: String,
-    pub name: String,
-    pub quant: String,
-    pub size: u64,
-    /// Identifiers of its loaded copies.
-    pub instances: Vec<String>,
-}
 
 pub fn models(port: u16) -> Result<Vec<Entry>, String> {
     let v = call(port, "GET", "/api/v1/models", None, Duration::from_secs(5))?;
@@ -86,7 +76,9 @@ fn parse(answer: &str) -> Result<Value, String> {
     }
     let message = v["error"]["message"].as_str().or(v["error"].as_str());
     Err(match (status, message) {
-        (401 | 403, _) => "LM Studio's server asks for an API token, which Vitals doesn't support".into(),
+        (401 | 403, _) => {
+            "LM Studio's server asks for an API token, which Vitals doesn't support".into()
+        }
         (_, Some(m)) => m.to_string(),
         _ => format!("LM Studio answered with error {status}"),
     })
@@ -106,7 +98,10 @@ mod tests {
         assert_eq!(a.instances, ["a:2"]);
         assert_eq!(entry(&v["models"][1]), Entry { key: "b".into(), ..Default::default() });
         let err = |s: &str| parse(s).unwrap_err();
-        assert_eq!(err("HTTP/1.1 404 Not Found\r\n\r\n{\"error\":{\"message\":\"No such model\"}}"), "No such model");
+        assert_eq!(
+            err("HTTP/1.1 404 Not Found\r\n\r\n{\"error\":{\"message\":\"No such model\"}}"),
+            "No such model"
+        );
         assert!(err("HTTP/1.1 401 Unauthorized\r\n\r\n{}").contains("token"));
         assert!(err("HTTP/1.1 500 X\r\n\r\n<html>").contains("500"));
         assert!(parse("").is_err());

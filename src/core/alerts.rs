@@ -22,8 +22,8 @@ pub struct Readings {
     /// LM Studio's GPU memory that lives in system RAM.
     pub spilled: u64,
     pub gpu_temp: u32,
-    /// Letter, free bytes and total bytes.
-    pub volumes: Vec<(char, u64, u64)>,
+    /// Name, free bytes and total bytes.
+    pub volumes: Vec<(String, u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,7 +102,7 @@ impl Default for Limits {
 }
 
 /// A rule, and for drives which one.
-type Kind = (Rule, char);
+type Kind = (Rule, String);
 
 #[derive(Clone, Copy)]
 enum Level {
@@ -156,14 +156,15 @@ impl Watcher {
                 Rule::Spill => (r.spilled as f64 / GB as f64, at / 2.0, 10.0),
                 Rule::Heat => (r.gpu_temp as f64, at - 5.0, 15.0),
                 Rule::Disk => {
-                    for &(letter, free, total) in &r.volumes {
+                    for (name, free, total) in &r.volumes {
+                        let (free, total) = (*free, *total);
                         let total_gb = total as f64 / GB as f64;
                         // A drive smaller than the limit would never be fine.
                         let at = if total_gb <= at { total_gb / 10.0 } else { at };
                         let state = level(-(free as f64 / GB as f64), -at, -at * 1.25);
-                        if total > 0 && self.fires(now, (info.rule, letter), 5.0, state) {
+                        if total > 0 && self.fires(now, (info.rule, name.clone()), 5.0, state) {
                             out.push(Alert {
-                                title: format!("{letter}: is running out of space"),
+                                title: format!("{name} is running out of space"),
                                 body: format!("{} free of {}.", gb(free), gb(total)),
                             });
                         }
@@ -171,7 +172,7 @@ impl Watcher {
                     continue;
                 }
             };
-            if self.fires(now, (info.rule, ' '), hold_s, level(value, at, fine)) {
+            if self.fires(now, (info.rule, String::new()), hold_s, level(value, at, fine)) {
                 out.push(describe(info.rule, at, r));
             }
         }
@@ -316,13 +317,17 @@ mod tests {
         assert!(alerts(&Readings::default(), &d).is_empty(), "missing sensors must stay quiet");
         let commit = Readings { commit: 73 * GB, commit_limit: 76 * GB, ..Default::default() };
         assert_eq!(alerts(&commit, &d), ["Memory is almost used up"]);
-        let mut spill =
-            Readings { vram_used: 15 * GB, vram_total: 16 * GB, spilled: 4 * GB, ..Default::default() };
+        let mut spill = Readings {
+            vram_used: 15 * GB,
+            vram_total: 16 * GB,
+            spilled: 4 * GB,
+            ..Default::default()
+        };
         assert_eq!(alerts(&spill, &d), ["The model doesn't fit in VRAM"]);
         spill.vram_used = 5 * GB;
         assert!(alerts(&spill, &d).is_empty());
         let disks = |free| Readings {
-            volumes: vec![('C', free * GB, 1900 * GB), ('D', 3 * GB, 18 * GB)],
+            volumes: vec![("C:".into(), free * GB, 1900 * GB), ("D:".into(), 3 * GB, 18 * GB)],
             ..Default::default()
         };
         assert!(alerts(&disks(28), &d).is_empty());

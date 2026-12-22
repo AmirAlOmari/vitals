@@ -1,11 +1,10 @@
 //! The compact strip: the main numbers in a small window that stays on top.
 
 use super::Vitals;
+use super::chart::{self, Marks};
 use super::timeline::*;
 use super::widgets::*;
-use crate::chart::{self, Marks};
-use crate::lm::Phase;
-use crate::win;
+use crate::core::lm::Phase;
 use gpui::prelude::*;
 use gpui::*;
 
@@ -20,7 +19,7 @@ impl Vitals {
     /// Swaps the main window for the strip.
     pub fn open_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_bounds(window);
-        win::hide(window);
+        self.os.desktop.hide(window);
         self.settings_open = false;
         self.settings.compact = true;
         if self.strip.is_some() {
@@ -40,12 +39,15 @@ impl Vitals {
         };
         let vitals = cx.entity();
         let place = self.settings.strip_at;
+        let desktop = self.os.desktop.clone();
         let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 cx.observe(&vitals, |_, _, cx| cx.notify()).detach();
                 cx.observe_window_bounds(window, |this: &mut Strip, window, cx| {
-                    let at = win::corner(window);
-                    this.vitals.update(cx, |v, _| v.settings.strip_at = at.or(v.settings.strip_at));
+                    this.vitals.update(cx, |v, _| {
+                        let at = v.os.desktop.corner(window);
+                        v.settings.strip_at = at.or(v.settings.strip_at);
+                    });
                 })
                 .detach();
                 Strip { vitals, areas: Default::default() }
@@ -54,9 +56,9 @@ impl Vitals {
         cx.spawn(async move |this, cx| {
             let handle = opening.await;
             if let Ok(h) = &handle {
-                let native = h.update(cx, |_, window, _| (win::hwnd(window), window.scale_factor()));
-                if let Ok((Some(hwnd), scale)) = native {
-                    win::place_strip(hwnd, scale, place, [width, HEIGHT]);
+                let size = [width, HEIGHT];
+                if let Ok(put) = h.update(cx, |_, w, _| desktop.strip_placer(w, place, size)) {
+                    put();
                 }
             }
             let _ = this.update(cx, |v, cx| match handle {
@@ -117,7 +119,10 @@ fn item(label: &'static str, width: f32) -> Div {
 }
 
 fn level(value: f32, warn: f32) -> Div {
-    div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if value >= warn { WARN } else { INK })).child(percent(value))
+    div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if value >= warn { WARN } else { INK }))
+        .child(percent(value))
 }
 
 impl Render for Strip {
@@ -158,9 +163,10 @@ impl Render for Strip {
         let busy = v.lm.models.iter().any(|m| m.phase != Phase::Idle);
         items.push(match v.lm.live.tps.filter(|_| busy) {
             Some(t) => item("Reply", 118.).child(format!("{t:.1} tok/s")),
-            None if busy => item("Reply", 118.).child(div().text_color(rgb(INK2)).child("reading…")),
-            None => item("Net", 118.)
-                .child(rate(v.time.last(DOWN).max(v.time.last(UP)))),
+            None if busy => {
+                item("Reply", 118.).child(div().text_color(rgb(INK2)).child("reading…"))
+            }
+            None => item("Net", 118.).child(rate(v.time.last(DOWN).max(v.time.last(UP)))),
         });
         let glyph = |id: &'static str, glyph: &'static str, main: bool| {
             div()

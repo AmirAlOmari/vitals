@@ -1,20 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod alerts;
-mod chart;
-mod history;
-mod lm;
-mod lm_api;
-mod pdh;
-mod requests;
-mod settings;
-mod sys;
-mod tray;
+mod adapters;
+mod core;
 mod ui;
-mod win;
-mod wsl;
 
+use crate::core::model::Snapshot;
+use crate::core::ports::{ModelServer, SettingsStore};
+use adapters::files::{history::HistoryFiles, requests::RequestFile, settings::SettingsFile};
+use adapters::{lm_studio, os};
 use gpui::*;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -36,25 +31,34 @@ impl Control {
     }
 }
 
+/// Where Vitals keeps its files. `VITALS_DATA_DIR` moves them, which also lets a second copy run.
+fn data_dir() -> PathBuf {
+    match std::env::var_os("VITALS_DATA_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => dir.into(),
+        None => os::data_dir(),
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--dump") {
         return dump();
     }
-    let data_dir = settings::data_dir();
-    let name = tray::instance_name(&data_dir);
-    if !win::claim(&name) {
-        return tray::show_existing(&name);
+    let data_dir = data_dir();
+    if !os::first_copy(&data_dir) {
+        return;
     }
     let start_hidden = std::env::args().any(|a| a == "--tray");
-    let settings = settings::Settings::load(&data_dir);
-    win::refresh_startup_entry();
+    let store = Box::new(SettingsFile(data_dir.clone()));
+    let settings = store.load();
     let control = Arc::new(Control {
         interval_ms: AtomicU64::new(settings.interval_ms),
         paused: AtomicBool::new(false),
         token_stats: Arc::new(AtomicBool::new(settings.token_stats)),
         sampler: Default::default(),
     });
-    let lm = lm::start(control.token_stats.clone(), data_dir.clone());
+    let models =
+        Arc::new(lm_studio::start(control.token_stats.clone(), RequestFile(data_dir.clone())));
+    let history = Box::new(HistoryFiles::new(data_dir.join("history")));
     let (tx, rx) = async_channel::bounded(4);
     let c = control.clone();
     let thread = std::thread::Builder::new()
@@ -64,7 +68,7 @@ fn main() {
     let _ = control.sampler.set(thread.thread().clone());
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let tray = tray::Tray::start(name);
+        let tray = os::tray(&data_dir);
         let options = WindowOptions {
             // The view moves it to its last position first, then shows it.
             show: false,
@@ -76,14 +80,28 @@ fn main() {
             }),
             ..Default::default()
         };
-        let setup = ui::Setup { control, lm, samples: rx, settings, data_dir, tray, start_hidden };
+        let setup = ui::Setup {
+            os: os::os(),
+            control,
+            models,
+            samples: rx,
+            settings,
+            store,
+            history,
+            tray,
+            start_hidden,
+        };
         let window =
             cx.open_window(options, |window, cx| cx.new(|cx| ui::Vitals::new(setup, window, cx)));
         cx.spawn(async move |cx| {
             let main = window.await.expect("open window").window_id();
             // The compact strip comes and goes without ending the program.
             cx.update(|cx| {
-                let quit = move |cx: &mut App, id| if id == main { cx.quit() };
+                let quit = move |cx: &mut App, id| {
+                    if id == main {
+                        cx.quit()
+                    }
+                };
                 cx.on_window_closed(quit).detach();
             });
         })
@@ -91,8 +109,8 @@ fn main() {
     });
 }
 
-fn sample_loop(control: &Control, tx: &async_channel::Sender<sys::Snapshot>) {
-    let mut sampler = sys::Sampler::new();
+fn sample_loop(control: &Control, tx: &async_channel::Sender<Snapshot>) {
+    let mut monitor = os::monitor();
     let mut next = Instant::now() + Duration::from_millis(500);
     loop {
         // `park_timeout` may return early, so wait against a deadline.
@@ -106,7 +124,7 @@ fn sample_loop(control: &Control, tx: &async_channel::Sender<sys::Snapshot>) {
         if control.paused.load(Ordering::Relaxed) {
             continue;
         }
-        if tx.send_blocking(sampler.sample()).is_err() {
+        if tx.send_blocking(monitor.sample()).is_err() {
             return;
         }
     }
@@ -114,12 +132,12 @@ fn sample_loop(control: &Control, tx: &async_channel::Sender<sys::Snapshot>) {
 
 /// `vitals --dump`: prints one reading as text and exits.
 fn dump() {
-    let lm = lm::start(Arc::new(AtomicBool::new(false)), settings::data_dir());
-    let mut sampler = sys::Sampler::new();
-    let mut s = sys::Snapshot::default();
+    let models = lm_studio::start(Arc::new(AtomicBool::new(false)), RequestFile(data_dir()));
+    let mut monitor = os::monitor();
+    let mut s = Snapshot::default();
     for _ in 0..2 {
         std::thread::sleep(Duration::from_millis(1000));
-        s = sampler.sample();
+        s = monitor.sample();
     }
     s.procs.sort_by_key(|p| std::cmp::Reverse(p.vram.max(p.mem)));
     let mut rank = 0;
@@ -127,5 +145,5 @@ fn dump() {
         rank += 1;
         rank <= 12 || p.cpu >= 1.0
     });
-    println!("{s:#?}\n{:#?}", lm.lock().unwrap());
+    println!("{s:#?}\n{:#?}", models.state().lock().unwrap());
 }
