@@ -50,6 +50,9 @@ env:
 #
 # A container image with all of that was slower: loading one takes 11 to 19 s on every run, and
 # Windows jobs can't use one at all.
+#
+# The caches are as small as is useful. Compressing them harder saves 5 to 17 % but takes up to
+# minutes, and once they exceed GitHub's 10 GB, it removes the ones that nobody used for longest.
 
 jobs:
   format:
@@ -93,14 +96,13 @@ jobs:
           run=$(gh api "$api/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
             --jq '.workflow_runs[0].id // empty') || exit 0
           [ -n "$run" ] || exit 0
-          kept=$(gh api "$api/actions/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired | not)] | length')
+          kept=$(gh api "$api/actions/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired | not)] | length') || exit 0
           if [ "$kept" = 2 ]; then
             echo "Already built: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
             echo "run=$run" >> "$GITHUB_OUTPUT"
           fi
 
   reuse:
-    name: reuse (${{ matrix.system }})
     needs: earlier
     if: needs.earlier.outputs.run != ''
     strategy:
