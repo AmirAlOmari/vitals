@@ -1,6 +1,6 @@
 //! The dashboard window.
 
-use crate::chart::{self, Area, POINTS, Ring};
+use crate::chart::{self, Area, Ring};
 use crate::lm::{self, Link, Phase};
 use crate::sys::{Proc, Snapshot};
 use crate::Control;
@@ -191,7 +191,7 @@ impl Vitals {
         &mut self,
         id: ChartId,
         series: &[(&'static str, Ring, u32)],
-        max: f32,
+        scale: Scale,
         format: fn(f32) -> String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -211,12 +211,12 @@ impl Vitals {
             (!values.is_empty()).then(|| format!("{}  ·  {when}", values.join("  ")))
         });
         let hit = area.clone();
-        div()
+        let plot = div()
             .id(("plot", id as usize))
             .relative()
             .flex_1()
-            .min_h(px(44.))
-            .child(chart::lines(&refs, max, back, rgb(GRID), area))
+            .min_w_0()
+            .child(chart::lines(&refs, scale.max, back, rgb(GRID), area))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 let next = chart::sample_at(&hit, e.position).map(|b| (id, b));
                 if next != this.hover {
@@ -243,7 +243,9 @@ impl Vitals {
                         .text_color(rgb(INK))
                         .child(tip),
                 )
-            })
+            });
+        // Room for the top and bottom labels, which reach past the plot.
+        div().flex_1().min_h(px(52.)).py(px(4.)).flex().child(scale.labels()).child(plot)
     }
 
     fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -340,7 +342,7 @@ impl Vitals {
                 )
         }));
         let series = [("", self.hist.cpu.clone(), BLUE)];
-        let plot = self.plot(ChartId::Cpu, &series, 100.0, percent, cx);
+        let plot = self.plot(ChartId::Cpu, &series, Scale::percent(), percent, cx);
         card("CPU", None).child(head).child(plot).child(cores).child(foot)
     }
 
@@ -359,7 +361,7 @@ impl Vitals {
             ("Cached", gb(s.mem_cached)),
         ]);
         let series = [("", self.hist.mem.clone(), BLUE)];
-        let plot = self.plot(ChartId::Mem, &series, 100.0, percent, cx);
+        let plot = self.plot(ChartId::Mem, &series, Scale::percent(), percent, cx);
         card("Memory", alert).child(headline(format!("{p:.0}"), "%", used)).child(plot).child(foot)
     }
 
@@ -379,7 +381,7 @@ impl Vitals {
             ("Fan", g.fan.map_or("n/a".into(), |f| format!("{f}%"))),
         ]);
         let series = [("", self.hist.gpu.clone(), BLUE)];
-        let plot = self.plot(ChartId::Gpu, &series, 100.0, percent, cx);
+        let plot = self.plot(ChartId::Gpu, &series, Scale::percent(), percent, cx);
         card("GPU", alert).child(head).child(plot).child(foot)
     }
 
@@ -410,7 +412,7 @@ impl Vitals {
             .child(key(BLUE, "LM Studio", gb(lm)))
             .child(key(0x6b7280, "Other", gb(g.vram_used - lm)));
         let series = [("", self.hist.vram.clone(), BLUE)];
-        let plot = self.plot(ChartId::Vram, &series, 100.0, percent, cx);
+        let plot = self.plot(ChartId::Vram, &series, Scale::percent(), percent, cx);
         card("VRAM", alert)
             .child(headline(format!("{p:.0}"), "%", used))
             .child(plot)
@@ -420,7 +422,7 @@ impl Vitals {
 
     fn disk(&mut self, cx: &mut Context<Self>) -> Div {
         let (r, w) = (self.hist.read.clone(), self.hist.write.clone());
-        let max = scale(r.max().max(w.max()), 1e6);
+        let scale = Scale::rate(r.max().max(w.max()), 1048576.0);
         let legend = div()
             .flex()
             .flex_wrap()
@@ -451,17 +453,16 @@ impl Vitals {
             .children(disks)
             .children(volumes);
         let plot =
-            self.plot(ChartId::Disk, &[("Read", r, BLUE), ("Write", w, ORANGE)], max, rate, cx);
+            self.plot(ChartId::Disk, &[("Read", r, BLUE), ("Write", w, ORANGE)], scale, rate, cx);
         card("Disk", low.then(|| pill(WARN, "Low space")))
             .child(legend)
             .child(plot)
-            .child(axis_note(max))
             .child(details)
     }
 
     fn network(&mut self, cx: &mut Context<Self>) -> Div {
         let (d, u) = (self.hist.down.clone(), self.hist.up.clone());
-        let max = scale(d.max().max(u.max()), 1e5);
+        let scale = Scale::rate(d.max().max(u.max()), 102400.0);
         let legend = div()
             .flex()
             .flex_wrap()
@@ -479,8 +480,8 @@ impl Vitals {
             .children(links)
             .child(row("Received".into(), bytes(self.net_total.0)))
             .child(row("Sent".into(), bytes(self.net_total.1)));
-        let plot = self.plot(ChartId::Net, &[("Down", d, BLUE), ("Up", u, ORANGE)], max, rate, cx);
-        card("Network", None).child(legend).child(plot).child(axis_note(max)).child(details)
+        let plot = self.plot(ChartId::Net, &[("Down", d, BLUE), ("Up", u, ORANGE)], scale, rate, cx);
+        card("Network", None).child(legend).child(plot).child(details)
     }
 
     fn lm_studio(&self, cx: &mut Context<Self>) -> Div {
@@ -573,6 +574,7 @@ impl Vitals {
 
         let speeds: Vec<f32> = lm.requests.iter().map(|r| r.tps).collect();
         let best = speeds.iter().copied().fold(0.0, f32::max);
+        let scale = Scale::count(best);
         let history = div()
             .flex_1()
             .min_w_0()
@@ -580,13 +582,17 @@ impl Vitals {
             .flex_col()
             .gap(px(6.))
             .child(row("Speed by request".into(), if best > 0.0 { format!("best {best:.0} tok/s") } else { String::new() }))
-            .child(div().flex_1().min_h(px(30.)).child(chart::columns(
-                speeds,
-                40,
-                best,
-                rgb(BLUE),
-                rgb(GRID),
-            )));
+            .child(
+                div().flex_1().min_h(px(38.)).py(px(4.)).flex().child(scale.labels()).child(
+                    div().flex_1().min_w_0().child(chart::columns(
+                        speeds,
+                        40,
+                        scale.max,
+                        rgb(BLUE),
+                        rgb(GRID),
+                    )),
+                ),
+            );
 
         let used = lm.context_used.get(&m.id).copied();
         let usage = self.lm_usage();
@@ -954,11 +960,55 @@ fn empty(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn axis_note(max: f32) -> Div {
-    div()
-        .text_size(px(11.))
-        .text_color(rgb(INK3))
-        .child(format!("Scale 0 to {}  ·  last {POINTS} readings", rate(max)))
+/// A chart's vertical scale, from 0 to a round top value.
+struct Scale {
+    max: f32,
+    /// Top, middle and bottom labels.
+    ticks: [String; 3],
+    /// Fixed, so the plot doesn't shift sideways when the scale changes.
+    width: Pixels,
+}
+
+impl Scale {
+    fn percent() -> Self {
+        Self { max: 100.0, ticks: ["100%", "50%", "0%"].map(String::from), width: px(34.) }
+    }
+
+    /// Bytes per second, with all labels in the same unit.
+    fn rate(v: f32, floor: f32) -> Self {
+        let v = v.max(floor);
+        let (unit, name) = [(1024.0, "KB/s"), (1048576.0, "MB/s"), (1073741824.0, "GB/s")]
+            .into_iter()
+            .find(|(unit, _)| v / unit <= 1000.0)
+            .unwrap_or((1073741824.0, "GB/s"));
+        let top = round_top(v / unit);
+        let ticks = [format!("{} {name}", tick(top)), format!("{} {name}", tick(top / 2.0)), "0".into()];
+        Self { max: top * unit, ticks, width: px(60.) }
+    }
+
+    fn count(v: f32) -> Self {
+        let max = round_top(v.max(1.0));
+        Self { max, ticks: [tick(max), tick(max / 2.0), "0".into()], width: px(30.) }
+    }
+
+    /// The labels, each centred on its grid line.
+    fn labels(&self) -> Div {
+        div().w(self.width).flex_none().relative().child(
+            div()
+                .absolute()
+                .top(px(-6.))
+                .bottom(px(-6.))
+                .right(px(7.))
+                .flex()
+                .flex_col()
+                .items_end()
+                .justify_between()
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .text_color(rgb(INK2))
+                .children(self.ticks.clone().map(|t| div().whitespace_nowrap().child(t))),
+        )
+    }
 }
 
 fn table_row() -> Div {
@@ -1032,13 +1082,15 @@ fn bits(bps: u64) -> String {
     }
 }
 
-/// A round axis top (1, 2 or 5 times a power of ten) that fits `v`.
-fn scale(v: f32, floor: f32) -> f32 {
-    // Work in binary MB so the label comes out round.
-    const MB: f32 = 1048576.0;
-    let v = v.max(floor) / MB;
-    let p = 10f32.powf(v.log10().floor());
-    [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).find(|t| *t >= v).unwrap_or(10.0 * p) * MB
+/// A round number at or just above `v` whose half is round too.
+fn round_top(v: f32) -> f32 {
+    let p = 10f32.powi(v.log10().floor() as i32);
+    [1.0, 2.0, 4.0, 6.0, 8.0].into_iter().map(|m| m * p).find(|t| *t >= v).unwrap_or(10.0 * p)
+}
+
+fn tick(v: f32) -> String {
+    let s = format!("{v:.1}");
+    s.strip_suffix(".0").map(String::from).unwrap_or(s)
 }
 
 fn thousands(n: u64) -> String {
@@ -1069,7 +1121,7 @@ fn ago(s: u64) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would pull in GPUI's own `test` macro.
-    use super::{bits, duration, pct, rate, scale, thousands};
+    use super::{Scale, bits, duration, pct, rate, thousands};
 
     #[test]
     fn formats() {
@@ -1077,8 +1129,26 @@ mod tests {
         assert_eq!(thousands(999), "999");
         assert_eq!(duration(90061), "1d 1h");
         assert_eq!(bits(2_500_000_000), "2.5 Gbps");
-        assert_eq!(rate(scale(3.2e6, 1e6)), "5.0 MB/s");
-        assert_eq!(rate(scale(0.0, 1e5)), "102 KB/s");
+        assert_eq!(rate(3.2e6), "3.1 MB/s");
         assert_eq!(pct(1, 0), 0.0);
+    }
+
+    #[test]
+    fn scales() {
+        const MB: f32 = 1048576.0;
+        let rate = |v| Scale::rate(v, 102400.0);
+        assert_eq!(rate(0.0).ticks, ["100 KB/s", "50 KB/s", "0"]);
+        assert_eq!(rate(1010.0 * 1024.0).ticks, ["1 MB/s", "0.5 MB/s", "0"]);
+        assert_eq!(rate(3.2 * MB).ticks, ["4 MB/s", "2 MB/s", "0"]);
+        assert_eq!(rate(1020.0 * MB).ticks, ["1 GB/s", "0.5 GB/s", "0"]);
+        assert_eq!(Scale::count(0.0).ticks, ["1", "0.5", "0"]);
+        assert_eq!(Scale::count(69.0).ticks, ["80", "40", "0"]);
+        // Nothing may be drawn above the top label.
+        for i in 0..4000 {
+            let v = 1.013f32.powi(i % 2000) * 100.0;
+            if v < 1e12 {
+                assert!(rate(v).max >= v * 0.99999, "{v}");
+            }
+        }
     }
 }

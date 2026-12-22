@@ -46,6 +46,14 @@ pub fn sample_at(area: &Area, pos: Point<Pixels>) -> Option<usize> {
     Some(((1.0 - f) * (POINTS - 1) as f32).round() as usize)
 }
 
+/// Lines at the top, middle and bottom, where the scale's three labels sit.
+fn grid_lines(b: Bounds<Pixels>, color: Rgba, window: &mut Window) {
+    for f in [0.0, 0.5, 1.0] {
+        let y = (b.top() + (b.size.height - px(1.)) * f).floor();
+        window.paint_quad(fill(Bounds::new(point(b.left(), y), size(b.size.width, px(1.))), color));
+    }
+}
+
 /// Lines over a shared 0..`max` scale, newest at the right. The first series gets a soft fill.
 pub fn lines(
     series: &[(&Ring, Rgba)],
@@ -59,13 +67,7 @@ pub fn lines(
     canvas(
         move |b, _, _| area.set(b),
         move |b, _, window, _| {
-            for i in 0..=2 {
-                let y = (b.top() + b.size.height * (i as f32 / 2.0)).floor();
-                window.paint_quad(fill(
-                    Bounds::new(point(b.left(), y), size(b.size.width, px(1.))),
-                    grid,
-                ));
-            }
+            grid_lines(b, grid, window);
             let step = b.size.width / (POINTS - 1) as f32;
             for (n, (values, color)) in series.iter().enumerate() {
                 if values.len() < 2 {
@@ -113,10 +115,7 @@ pub fn columns(values: Vec<f32>, slots: usize, max: f32, color: Rgba, grid: Rgba
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
-            window.paint_quad(fill(
-                Bounds::new(point(b.left(), b.bottom() - px(1.)), size(b.size.width, px(1.))),
-                grid,
-            ));
+            grid_lines(b, grid, window);
             let slot = b.size.width / slots as f32;
             let w = (slot - px(2.)).min(px(24.)).max(px(1.));
             let first = slots.saturating_sub(values.len());
