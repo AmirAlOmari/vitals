@@ -35,13 +35,18 @@ fn main() -> io::Result<()> {
     }
     match std::env::args().nth(1).as_deref() {
         None => {}
+        Some("--version") => {
+            println!("Vitals {}", vitals_core::VERSION);
+            return Ok(());
+        }
         Some("--dump") => {
             println!("{}", vitals_adapters::dump());
             return Ok(());
         }
         Some(_) => {
             println!("Vitals in the terminal. Press ? inside for the keys.\n");
-            println!("  --dump    Print one reading as text");
+            println!("  --dump       Print one reading as text");
+            println!("  --version    Print the version");
             return Ok(());
         }
     }

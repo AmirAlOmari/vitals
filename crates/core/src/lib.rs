@@ -22,6 +22,12 @@ pub mod session;
 pub mod settings;
 pub mod timeline;
 
+/// The number of the release on GitHub, which its workflow passes in when it builds one.
+pub const VERSION: &str = match option_env!("VITALS_VERSION") {
+    Some(number) => number,
+    None => concat!(env!("CARGO_PKG_VERSION"), "-local"),
+};
+
 /// Unix time in seconds.
 pub fn now() -> f64 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
