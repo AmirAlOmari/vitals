@@ -1,13 +1,13 @@
 # Vitals
 
-A native monitor for CPU, memory, disk, network, GPU, VRAM and LM Studio, for Windows and Linux. Built with
-Rust and [GPUI](https://gpui.rs).
+A native monitor for CPU, memory, disk, network, GPU, VRAM and LM Studio, for Windows and Linux, in a window or
+in the terminal. Built with Rust, [GPUI](https://gpui.rs) and [Ratatui](https://ratatui.rs).
 
 ![Vitals on Windows, showing live readings and the busiest programs](docs/live.png)
 
 There is no installer. [Build it](#build), or take the latest one from the
 [builds on GitHub](https://github.com/AmirAlOmari/vitals/actions/workflows/build.yml) (needs a GitHub account), then
-run `vitals`. It doesn't need admin rights. The [CPU temperature on Windows](#temperatures) is optional and does.
+run `vitals` for the window or `vitals-tui` for the [terminal version](#in-the-terminal). It doesn't need admin rights. The [CPU temperature on Windows](#temperatures) is optional and does.
 
 ## What it does
 
@@ -58,6 +58,35 @@ On Windows, the LM Studio numbers and the 24 hours of history are sample data. T
 
 Hover a chart to read its values. The layout goes from four columns to two to one as the window narrows.
 `vitals --dump` prints one reading as text (on Windows, add `| more`), and `--tray` starts without a window.
+
+## In the terminal
+
+`vitals-tui` shows the same charts, history, temperatures, alerts and LM Studio numbers. It is one small file that
+needs no desktop, so it also works over SSH. In the picture, the history and LM Studio
+numbers are sample data.
+
+![The terminal version with the last 24 hours and the busiest programs at a chosen moment](docs/terminal.png)
+
+The letters and numbers above do the same here, except `T` and `K`. These are new or different:
+
+| Key | Action |
+|---|---|
+| `←` `→` | Look back in time, with the busiest programs of that moment. `Shift` moves faster |
+| `E` | Show the same moment on the next chart |
+| `Tab` | Next list: processes, temperatures, requests, models, speed by length |
+| `↑` `↓` | Select in the list |
+| `Enter` | Load or unload the selected model, or open WSL in the process list |
+| `?` | Show all keys |
+| `Q` | Quit |
+
+You can also click charts and lists. The layout adapts to the size, and 80 by 24 characters are enough for
+everything.
+
+- **Icons and smooth charts** need a [Nerd Font](https://www.nerdfonts.com). They are on by default on Linux and off on
+  Windows. If you see boxes instead of icons, turn them off in the settings (`S`).
+- **Alerts** appear at the bottom, together with the terminal's bell.
+- **Both versions can run at once** and share their history. The one that started first records it and saves
+  settings. When it ends, the other takes over recording.
 
 ## Alerts
 
@@ -124,6 +153,7 @@ to start afresh. Set `VITALS_DATA_DIR` to use another one.
 | `settings.json` | Your settings |
 | `history\` | A week of readings, about 10 MB, with the names of the busiest programs |
 | `requests.jsonl` | Model names, token counts and speeds of the last few thousand requests. Never any text |
+| `recording.lock` | Empty. Marks which running copy records |
 
 **Start with Windows** adds a `Vitals` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 **Start at login** on Linux adds `~/.config/autostart/vitals.desktop`.
@@ -160,13 +190,14 @@ Made for CachyOS with KDE Plasma on Wayland. Other distributions and desktops sh
 
 | Folder | Contents |
 |---|---|
-| `src/core` | Readings, history, alert rules and comparisons. `ports.rs` lists what it needs from outside |
-| `src/adapters` | Windows, Linux with AMD, NVIDIA, LM Studio and files, each fitting one of those ports |
-| `src/ui` | The GPUI windows |
-| `src/main.rs` | Connects them |
+| `crates/core` | Readings, history, alert rules, comparisons and everything else that any user interface needs. `ports.rs` lists what it needs from outside |
+| `crates/adapters` | Windows, Linux with AMD, NVIDIA, LM Studio and files, each fitting one of those ports |
+| `crates/gui` | `vitals`, the GPUI windows |
+| `crates/tui` | `vitals-tui`, the terminal version |
 
-Dependencies only point inwards, towards the core. Where speed mattered more than that model, a comment
-starting with `PERF` says why.
+Dependencies only point inwards, towards the core. As each folder is a crate of its own, the compiler enforces that.
+The `main.rs` of each program connects the parts. Where speed mattered more than that model, a comment starting
+with `PERF` says why.
 
 ## Build
 
@@ -176,16 +207,19 @@ Needs Rust 1.100 or newer.
 cargo build --release
 ```
 
+This builds both programs into `target/release`. Add `-p vitals-tui` or `-p vitals` for only one of them.
+
 **Windows** also needs the Visual Studio C++ tools and the Windows SDK. If linking fails with `LNK1104: cannot open file`, the project path is too long for the linker. Move the
 project somewhere shorter, or set `CARGO_TARGET_DIR` to a short folder.
 
-**Linux** also needs a few packages. On CachyOS and Arch:
+**Linux** also needs a few packages for the window. The terminal version only needs Rust and a C compiler. On CachyOS
+and Arch:
 
 ```bash
 sudo pacman -S --needed base-devel rust wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig vulkan-icd-loader
 ```
 
-To get it into the application menu with its icon:
+To get the window into the application menu with its icon:
 
 ```bash
 install -Dm755 target/release/vitals ~/.local/bin/vitals
