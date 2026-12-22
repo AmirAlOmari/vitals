@@ -1,9 +1,10 @@
-//! The two LM Studio cards.
+//! The LM Studio card.
 
 use super::Vitals;
 use super::widgets::*;
 use crate::chart;
 use crate::lm::{self, Link, Phase};
+use crate::requests::{Request, model_key};
 use crate::sys::Proc;
 use gpui::prelude::*;
 use gpui::*;
@@ -72,7 +73,8 @@ impl Vitals {
                 div().truncate().text_size(px(12.)).text_color(rgb(INK2)).child(about.join("  ·  ")),
             );
 
-        let last = lm.requests.iter().rev().find(|r| r.model == m.id);
+        let own = |r: &&Request| model_key(&r.model) == model_key(&m.id);
+        let last = lm.requests.iter().rev().find(own);
         let dash = || "–".to_string();
         let speed = lm.live.tps.or(last.map(|r| r.tps)).map_or_else(dash, |t| format!("{t:.1}"));
         let read = lm.live.prompt_tps.or(last.map(|r| r.prompt_tps));
@@ -95,7 +97,11 @@ impl Vitals {
             .child(stat("Requests", lm.total_requests.to_string(), ""))
             .child(stat("Tokens written", thousands(lm.total_tokens), ""));
 
-        let speeds: Vec<f32> = lm.requests.iter().map(|r| r.tps).collect();
+        let speeds: Vec<f32> = {
+            let mut v: Vec<_> = lm.requests.iter().rev().filter(own).take(40).map(|r| r.tps).collect();
+            v.reverse();
+            v
+        };
         let best = speeds.iter().copied().fold(0.0, f32::max);
         let scale = Scale::count(best);
         let history = div()
@@ -165,7 +171,7 @@ impl Vitals {
         m: &lm::Model,
         usage: &Proc,
         best: f32,
-        last: Option<&lm::Request>,
+        last: Option<&Request>,
     ) -> Option<(u32, String)> {
         if let Some(e) = &self.lm.stream_error {
             return Some((WARN, format!("Token stats unavailable: {e}")));
@@ -187,48 +193,9 @@ impl Vitals {
         if let Some(r) = last.filter(|r| r.tps > 0.0 && r.tps < best * 0.5) {
             return Some((
                 WARN,
-                format!("The last reply ran at {:.0} tok/s; the best so far is {best:.0}.", r.tps),
+                format!("The last reply ran at {:.0} tok/s; the best recently was {best:.0}.", r.tps),
             ));
         }
         (!self.lm.engine.is_empty()).then(|| (INK3, format!("Engine: {}", self.lm.engine)))
-    }
-
-    pub fn requests(&self) -> Div {
-        let card = card("LM Studio requests", None);
-        if self.lm.requests.is_empty() {
-            let on = self.control.token_stats.load(Ordering::Relaxed);
-            return card.child(empty(if on {
-                "Each request shows up here once a model answers it."
-            } else {
-                "Token stats are off."
-            }));
-        }
-        let header = table_row()
-            .text_color(rgb(INK3))
-            .child(name_cell().child("Model"))
-            .child(cell().child("When"))
-            .child(cell().child("Prompt tok"))
-            .child(cell().child("Reply tok"))
-            .child(cell().child("First token"))
-            .child(cell().child("tok/s"));
-        let rows = self.lm.requests.iter().rev().map(|r| {
-            table_row()
-                .child(name_cell().truncate().child(r.model.clone()))
-                .child(cell().text_color(rgb(INK2)).child(ago(r.at.elapsed().as_secs())))
-                .child(cell().child(thousands(r.prompt_tokens)))
-                .child(cell().child(thousands(r.tokens)))
-                .child(cell().child(format!("{:.2} s", r.prompt_ms / 1000.0)))
-                .child(cell().child(format!("{:.1}", r.tps)))
-        });
-        card.child(header).child(
-            div()
-                .id("request-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(rows),
-        )
     }
 }

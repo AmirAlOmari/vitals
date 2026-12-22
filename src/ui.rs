@@ -1,6 +1,7 @@
 //! The dashboard window.
 
 mod lm_cards;
+mod lm_tabs;
 mod settings_panel;
 mod timeline;
 mod widgets;
@@ -18,6 +19,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use lm_tabs::LmTab;
 use settings_panel::LimitEdit;
 use timeline::*;
 use widgets::*;
@@ -50,6 +52,13 @@ pub struct Vitals {
     data_dir: PathBuf,
     settings_open: bool,
     editing: Option<LimitEdit>,
+    lm_tab: LmTab,
+    /// The model picked out in the speed chart. The latest one unless chosen.
+    lm_focus: Option<String>,
+    dot_hover: Option<usize>,
+    dot_area: Area,
+    /// A busy copy whose unload button was clicked once.
+    confirm_unload: Option<String>,
     /// Whether the window has been visible yet.
     shown: bool,
     starts_with_windows: bool,
@@ -130,6 +139,11 @@ impl Vitals {
             data_dir: setup.data_dir,
             settings_open: false,
             editing: None,
+            lm_tab: LmTab::Requests,
+            lm_focus: None,
+            dot_hover: None,
+            dot_area: Default::default(),
+            confirm_unload: None,
             shown: false,
             starts_with_windows: false,
             tray,
@@ -177,7 +191,6 @@ impl Vitals {
             gpu_temp: s.gpu.as_ref().map_or(0, |g| g.temp),
             volumes: s.volumes.iter().map(|v| (v.letter, v.free, v.total)).collect(),
         };
-        // Checked even when alerts are off, so turning them on doesn't report old news.
         let now = self.started.elapsed().as_secs_f64();
         let alerts = self.watcher.check(now, &readings, &self.settings.limits);
         if let Some(t) = &self.tray {
@@ -665,7 +678,7 @@ impl Render for Vitals {
             .when(cols == 4, |d| d.flex_1().min_h(px(200.)))
             .when(cols < 4, |d| d.flex_col().flex_none())
             .child(self.processes(cx).when(cols < 4, |d| d.h(px(320.))).when(cols == 4, |d| d.flex_1()))
-            .child(self.requests().when(cols < 4, |d| d.h(px(260.))).when(cols == 4, |d| d.flex_1()));
+            .child(self.lm_history(cols > 1, cx).when(cols < 4, |d| d.h(px(260.))).when(cols == 4, |d| d.flex_1()));
 
         div()
             .track_focus(&self.focus)

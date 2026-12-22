@@ -4,7 +4,9 @@ mod alerts;
 mod chart;
 mod history;
 mod lm;
+mod lm_api;
 mod pdh;
+mod requests;
 mod settings;
 mod sys;
 mod tray;
@@ -51,7 +53,7 @@ fn main() {
         token_stats: Arc::new(AtomicBool::new(settings.token_stats)),
         sampler: Default::default(),
     });
-    let lm = lm::start(control.token_stats.clone());
+    let lm = lm::start(control.token_stats.clone(), data_dir.clone());
     let (tx, rx) = async_channel::bounded(4);
     let c = control.clone();
     let thread = std::thread::Builder::new()
@@ -107,7 +109,7 @@ fn sample_loop(control: &Control, tx: &async_channel::Sender<sys::Snapshot>) {
 
 /// `vitals --dump`: prints one reading as text and exits.
 fn dump() {
-    let lm = lm::start(Arc::new(AtomicBool::new(false)));
+    let lm = lm::start(Arc::new(AtomicBool::new(false)), settings::data_dir());
     let mut sampler = sys::Sampler::new();
     let mut s = sys::Snapshot::default();
     for _ in 0..2 {

@@ -180,6 +180,52 @@ pub fn columns(values: Vec<f32>, slots: usize, max: f32, color: Rgba, grid: Rgba
     .size_full()
 }
 
+/// A dot at 0..1 across and 0..1 up.
+#[derive(Clone, Copy)]
+pub struct Dot {
+    pub x: f32,
+    pub y: f32,
+    pub color: Rgba,
+}
+
+fn dot_at(b: Bounds<Pixels>, d: &Dot) -> Point<Pixels> {
+    // Inset, so dots at the edges stay whole.
+    let r = px(4.);
+    point(b.left() + r + (b.size.width - r * 2.) * d.x, b.bottom() - r - (b.size.height - r * 2.) * d.y)
+}
+
+/// The dot closest to the pointer, if one is near.
+pub fn dot_near(area: &Area, pos: Point<Pixels>, dots: &[Dot]) -> Option<usize> {
+    let b = area.get();
+    let far = |d: &Dot| {
+        let p = dot_at(b, d) - pos;
+        f32::from(p.x).hypot(f32::from(p.y))
+    };
+    let near = dots.iter().enumerate().map(|(i, d)| (i, far(d)));
+    near.filter(|d| d.1 < 18.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|d| d.0)
+}
+
+pub fn scatter(dots: Vec<Dot>, hover: Option<usize>, grid: Rgba, area: Area) -> impl IntoElement {
+    canvas(
+        move |b, _, _| area.set(b),
+        move |b, _, window, _| {
+            grid_lines(b, grid, window);
+            let mut circle = |d: &Dot, r: Pixels, color: Rgba| {
+                let o = dot_at(b, d) - point(r, r);
+                window.paint_quad(fill(Bounds::new(o, size(r * 2., r * 2.)), color).corner_radii(r));
+            };
+            for d in &dots {
+                circle(d, px(3.5), d.color);
+            }
+            if let Some(d) = hover.and_then(|i| dots.get(i)) {
+                circle(d, px(6.), rgb(0xffffff));
+                circle(d, px(4.), Rgba { a: 1.0, ..d.color });
+            }
+        },
+    )
+    .size_full()
+}
+
 #[cfg(test)]
 mod tests {
     use super::runs;
