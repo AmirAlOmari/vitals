@@ -3,7 +3,7 @@
 A native monitor for CPU, memory, disk, network, GPU, VRAM and LM Studio, for Windows and Linux. Built with
 Rust and [GPUI](https://gpui.rs).
 
-![Vitals showing the last 24 hours, with the busiest programs at a chosen moment](screenshot.png)
+![Vitals on Windows, showing live readings and the busiest programs](docs/live.png)
 
 There is no installer. [Build it](#build), or take the latest one from the
 [builds on GitHub](https://github.com/AmirAlOmari/vitals/actions/workflows/build.yml) (needs a GitHub account), then
@@ -22,6 +22,26 @@ run `vitals`. It doesn't need admin rights. The [CPU temperature on Windows](#te
 - **Compact strip**: the main numbers in a small window that stays on top.
 - **Inside WSL** (Windows): click `vmmemWSL` in the process list to see the Linux programs and the file cache.
 - **Tray icon**: closing the window keeps Vitals running. Right-click the icon to quit.
+
+## Screenshots
+
+On Windows, the LM Studio numbers and the 24 hours of history are sample data. The rest are real readings.
+
+**The last 24 hours**, with the programs that caused a peak and reply speed by prompt length:
+
+![Charts of the last 24 hours, with the busiest programs at a chosen moment](docs/history.png)
+
+**Linux**, on KDE Plasma with an AMD APU:
+
+![Vitals on Linux with an AMD APU](docs/linux.png)
+
+**Temperatures**, and the **settings** with a limit for each alert:
+
+<img src="docs/temperatures.png" width="55%" alt="List of temperatures with the highest so far and the limit"> <img src="docs/settings.png" width="35%" alt="Settings with a switch and limit for each alert">
+
+**Compact strip**, which stays on top of other windows:
+
+![The compact strip with CPU, memory, GPU, VRAM and reply speed](docs/strip.png)
 
 ## Controls
 
@@ -172,3 +192,10 @@ install -Dm755 target/release/vitals ~/.local/bin/vitals
 install -Dm644 packaging/vitals.desktop -t ~/.local/share/applications
 install -Dm644 packaging/vitals.svg -t ~/.local/share/icons/hicolor/scalable/apps
 ```
+
+## License
+
+[MIT](LICENSE): use, change and share it as you like, as long as you keep the copyright notice.
+
+The two PawnIO modules in [packaging/pawnio](packaging/pawnio) are someone else's work under the LGPL 2.1. The Windows
+version contains them, unchanged.

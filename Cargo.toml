@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Native system, GPU and LM Studio monitor for Windows and Linux"
+license = "MIT"
+repository = "https://github.com/AmirAlOmari/vitals"
 
 [dependencies]
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
