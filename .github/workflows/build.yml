@@ -39,6 +39,17 @@ env:
 #   only read.
 #
 # To throw all of them away, change `prefix-key`.
+#
+# What else isn't repeated:
+#
+# - Rust, when the machine already comes with the version above, which it mostly does.
+# - The lookup and download of Linux libraries. Their few packages have a small cache of their own,
+#   renewed with each new version of the machine's image, about weekly.
+# - Builds after a merge. If the same commit already passed on its branch, main takes over those
+#   downloads. Only when a Cargo file changed it builds again, to leave new caches for all branches.
+#
+# A container image with all of that was slower: loading one takes 11 to 19 s on every run, and
+# Windows jobs can't use one at all.
 
 jobs:
   format:
@@ -48,11 +59,75 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$RUST" --profile minimal --component rustfmt
-      - run: cargo +"$RUST" fmt --all --check
+      - run: |
+          if ! rustc --version | grep -F "rustc $RUST "; then
+            rustup toolchain install "$RUST" --profile minimal --component rustfmt
+            rustup default "$RUST"
+          fi
+      - run: cargo fmt --all --check
+
+  earlier:
+    name: look for an earlier build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      # Whenever something is missing or fails here, the build simply runs.
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          files=$(gh api "$api/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename') || exit 0
+          if grep -E '(^|/)Cargo\.(toml|lock)$' <<< "$files"; then
+            echo "Dependencies may have changed, so main needs new caches."
+            exit 0
+          fi
+          # Only pushes to this repository count, never pull requests from elsewhere.
+          run=$(gh api "$api/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
+            --jq '.workflow_runs[0].id // empty') || exit 0
+          [ -n "$run" ] || exit 0
+          kept=$(gh api "$api/actions/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired | not)] | length')
+          if [ "$kept" = 2 ]; then
+            echo "Already built: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          fi
+
+  reuse:
+    name: reuse (${{ matrix.system }})
+    needs: earlier
+    if: needs.earlier.outputs.run != ''
+    strategy:
+      matrix:
+        system: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vitals-${{ matrix.system }}
+          path: files
+          run-id: ${{ needs.earlier.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vitals-${{ matrix.system }}
+          path: files
+          retention-days: 14
+          if-no-files-found: error
 
   build:
     name: ${{ matrix.job }} (${{ matrix.system }})
+    needs: earlier
+    if: ${{ !cancelled() && needs.earlier.outputs.run == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -75,18 +150,45 @@ jobs:
         with:
           persist-credentials: false
 
-      # Takes seconds, less than loading them from a cache would.
+      - name: Choose libraries
+        if: matrix.system == 'linux'
+        id: libraries
+        run: |
+          list="libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          # Packages have to fit those on the machine, so its version is part of the key.
+          echo "key=libraries-$ImageOS-$ImageVersion-$(sha256sum <<< "$list" | cut -c1-8)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.system == 'linux'
+        id: packages
+        with:
+          path: ~/packages
+          key: ${{ steps.libraries.outputs.key }}
+
       - name: Install libraries
         if: matrix.system == 'linux'
+        env:
+          CACHED: ${{ steps.packages.outputs.cache-hit }}
+          LIST: ${{ steps.libraries.outputs.list }}
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends libwayland-dev libxkbcommon-dev \
-            libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+          shopt -s nullglob # In case the machine comes with all of them one day.
+          if [ "$CACHED" != true ]; then
+            mkdir -p ~/packages /tmp/packages/partial
+            sudo apt-get update -q
+            sudo apt-get install -qy --no-install-recommends --download-only \
+              -o Dir::Cache::archives=/tmp/packages $LIST
+            for file in /tmp/packages/*.deb; do cp "$file" ~/packages/; done
+          fi
+          files=(~/packages/*.deb)
+          [ ${#files[@]} = 0 ] || sudo dpkg -i "${files[@]}" > /tmp/dpkg.log || { cat /tmp/dpkg.log; exit 1; }
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST" --profile minimal
-          rustup default "$RUST"
+          if ! rustc --version | grep -F "rustc $RUST "; then
+            rustup toolchain install "$RUST" --profile minimal
+            rustup default "$RUST"
+          fi
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
