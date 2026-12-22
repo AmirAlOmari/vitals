@@ -27,6 +27,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Whether the user has been told that closing keeps Vitals in the tray.
     pub tray_hint_shown: bool,
+    /// Whether the terminal version draws with a Nerd Font. Depends on the system unless chosen.
+    pub icons: Option<bool>,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             limits: Limits::default(),
             close_to_tray: true,
             tray_hint_shown: false,
+            icons: None,
         }
     }
 }

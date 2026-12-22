@@ -60,6 +60,7 @@ fn from_json(v: &Value) -> Settings {
         limits,
         close_to_tray: flag("close_to_tray", d.close_to_tray),
         tray_hint_shown: flag("tray_hint_shown", d.tray_hint_shown),
+        icons: v["terminal_icons"].as_bool(),
     }
 }
 
@@ -82,6 +83,7 @@ fn to_json(s: &Settings) -> Value {
         "alert_limits": limits,
         "close_to_tray": s.close_to_tray,
         "tray_hint_shown": s.tray_hint_shown,
+        "terminal_icons": s.icons,
     })
 }
 
@@ -111,6 +113,7 @@ mod tests {
             alerts: false,
             close_to_tray: false,
             tray_hint_shown: true,
+            icons: Some(true),
         };
         file.save(&s).unwrap();
         assert_eq!(file.load(), s);
