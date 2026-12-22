@@ -1,0 +1,11 @@
+[package]
+name = "vitals-core"
+description = "What Vitals knows and decides, without any system or user interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-channel.workspace = true

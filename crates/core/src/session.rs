@@ -1,0 +1,391 @@
+//! Everything a running Vitals knows, whichever user interface shows it.
+//!
+//! A user interface owns one [`Session`], hands it every reading, draws what it holds, and calls its
+//! methods when the user wants something.
+//!
+//! PERF: in a purist model a user interface would get view models made for it. Here it reads the
+//! [`Snapshot`] and [`lm::State`] as they are. Copying every process and request once a second would
+//! only end up with the same data twice.
+
+use crate::alerts::{Alert, RULES, Readings, Rule, Watcher};
+use crate::format::{pct, ratio};
+use crate::insight::Tone;
+use crate::lm;
+use crate::model::{Part, Proc, Snapshot};
+use crate::ports::*;
+use crate::sampler::Control;
+use crate::settings::{Settings, Sort};
+use crate::timeline::{Chart, Timeline};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+pub struct Session {
+    pub control: Arc<Control>,
+    pub models: Arc<dyn ModelServer>,
+    pub time: Rc<dyn LocalTime>,
+    pub words: Words,
+    pub lm: lm::State,
+    pub snap: Snapshot,
+    pub charts: Timeline,
+    /// The highest temperature of each part since the start.
+    pub hottest: HashMap<String, f32>,
+    /// Bytes received and sent since the start.
+    pub net_total: (f64, f64),
+    pub settings: Settings,
+    /// What the settings file holds now.
+    saved: Settings,
+    store: Box<dyn SettingsStore>,
+    watcher: Watcher,
+    last_sample: Instant,
+    started: Instant,
+}
+
+/// What a session is made of.
+pub struct Parts {
+    pub control: Arc<Control>,
+    pub models: Arc<dyn ModelServer>,
+    pub settings: Settings,
+    pub store: Box<dyn SettingsStore>,
+    pub history: Box<dyn HistoryLog>,
+    pub time: Rc<dyn LocalTime>,
+    pub words: Words,
+}
+
+impl Session {
+    pub fn new(p: Parts) -> Self {
+        Self {
+            control: p.control,
+            models: p.models,
+            time: p.time,
+            words: p.words,
+            lm: Default::default(),
+            snap: Default::default(),
+            charts: Timeline::new(p.history),
+            hottest: HashMap::new(),
+            net_total: (0.0, 0.0),
+            saved: p.settings.clone(),
+            settings: p.settings,
+            store: p.store,
+            watcher: Watcher::default(),
+            last_sample: Instant::now(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Takes in a new reading, and returns what the user should be told about.
+    pub fn on_sample(&mut self, s: Snapshot) -> Vec<Alert> {
+        let dt = self.last_sample.elapsed().as_secs_f64();
+        self.last_sample = Instant::now();
+        self.charts.push(&s);
+        let (down, up) = s.nets.iter().fold((0.0, 0.0), |a, n| (a.0 + n.down, a.1 + n.up));
+        self.net_total.0 += down * dt;
+        self.net_total.1 += up * dt;
+        for t in &s.temps {
+            let top = self.hottest.entry(t.name.clone()).or_insert(t.celsius);
+            *top = top.max(t.celsius);
+        }
+        self.snap = s;
+        self.refresh_models();
+        self.save_settings();
+        self.alerts()
+    }
+
+    /// Looks at the language models again. Also happens with every reading.
+    pub fn refresh_models(&mut self) {
+        self.lm = self.models.state().lock().unwrap().clone();
+    }
+
+    fn alerts(&mut self) -> Vec<Alert> {
+        if !self.settings.alerts {
+            // Turning alerts back on starts afresh.
+            self.watcher = Watcher::default();
+            return Vec::new();
+        }
+        let s = &self.snap;
+        let top = s.procs.iter().max_by_key(|p| p.mem);
+        let busiest = s.procs.iter().max_by(|a, b| a.cpu.total_cmp(&b.cpu));
+        let readings = Readings {
+            cpu: s.cpu,
+            top_cpu: busiest.map(|p| (p.name.clone(), p.cpu)).unwrap_or_default(),
+            mem_used: s.mem_used,
+            mem_total: s.mem_total,
+            commit: s.commit,
+            commit_limit: s.commit_limit,
+            top_memory: top.map(|p| (p.name.clone(), p.mem)).unwrap_or_default(),
+            vram_used: s.gpu.as_ref().map_or(0, |g| g.vram_used),
+            vram_total: s.gpu.as_ref().map_or(0, |g| g.vram_total),
+            spilled: self.lm_usage().shared_gpu,
+            temps: s.temps.clone(),
+            volumes: s.volumes.iter().map(|v| (v.name.clone(), v.free, v.total)).collect(),
+        };
+        let now = self.started.elapsed().as_secs_f64();
+        self.watcher.check(now, &readings, &self.settings.limits)
+    }
+
+    pub fn save_settings(&mut self) {
+        if self.settings != self.saved && self.store.save(&self.settings).is_ok() {
+            self.saved = self.settings.clone();
+        }
+    }
+
+    /// Writes what isn't on disk yet. For the very end.
+    pub fn finish(&mut self) {
+        self.save_settings();
+        self.charts.finish();
+    }
+
+    /// Seconds since the start.
+    pub fn age(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    // ---- what the user can change ----
+
+    pub fn interval(&self) -> u64 {
+        self.control.interval_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_interval(&mut self, ms: u64) {
+        self.settings.interval_ms = ms;
+        self.control.interval_ms.store(ms, Ordering::Relaxed);
+        self.control.wake();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.control.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.control.paused.fetch_xor(true, Ordering::Relaxed);
+        self.last_sample = Instant::now();
+        self.control.wake();
+    }
+
+    pub fn token_stats(&self) -> bool {
+        self.control.token_stats.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_token_stats(&mut self) {
+        self.settings.token_stats = !self.control.token_stats.fetch_xor(true, Ordering::Relaxed);
+    }
+
+    /// The alert rules that make sense here, as positions in [`RULES`].
+    pub fn rules(&self) -> Vec<usize> {
+        let fits = |i: &usize| match RULES[*i].rule {
+            // Not for parts that don't say how warm they are.
+            Rule::Heat(part) => self.snap.temps.iter().any(|t| t.part == part),
+            _ => true,
+        };
+        (0..RULES.len()).filter(fits).collect()
+    }
+
+    pub fn rule_title(&self, rule: usize) -> &'static str {
+        match RULES[rule].rule {
+            Rule::Commit => self.words.commit_over,
+            _ => RULES[rule].title,
+        }
+    }
+
+    /// Moves a limit by whole steps, and onto one after an odd typed value.
+    pub fn nudge_limit(&mut self, rule: usize, by: f64) {
+        let (info, l) = (&RULES[rule], &mut self.settings.limits.0[rule]);
+        let steps = l.at / info.step;
+        let next = if by > 0.0 { (steps + 0.01).floor() } else { (steps - 0.01).ceil() };
+        l.at = info.clamp((next + by) * info.step);
+    }
+
+    /// Unloads `instance`, or loads the model if there is none. `done` runs on another thread.
+    pub fn change_model(
+        &mut self,
+        key: String,
+        instance: Option<String>,
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        // Shown at once, before the thread gets going.
+        self.lm.action = Some((key.clone(), instance.is_none()));
+        let models = self.models.clone();
+        models.state().lock().unwrap().action = self.lm.action.clone();
+        std::thread::spawn(move || {
+            let load = instance.is_none();
+            let target = instance.unwrap_or_else(|| key.clone());
+            models.change(key, &target, load);
+            done();
+        });
+    }
+
+    // ---- what there is to see ----
+
+    /// LM Studio's processes, summed.
+    pub fn lm_usage(&self) -> Proc {
+        let mut out = Proc::default();
+        for p in &self.snap.procs {
+            if matches!(
+                p.name.as_str(),
+                "LM Studio" | "lm-studio" | "llmster" | "llama-server" | "lms"
+            ) {
+                out.cpu += p.cpu;
+                out.vram += p.vram;
+                out.shared_gpu += p.shared_gpu;
+                out.working_set += p.working_set;
+            }
+        }
+        out
+    }
+
+    pub fn cpu_temp(&self) -> Option<f32> {
+        self.snap.temps.iter().find(|t| t.part == Part::Cpu).map(|t| t.celsius)
+    }
+
+    /// All programs, in the chosen order.
+    pub fn sorted_procs(&self) -> Vec<&Proc> {
+        let value = |p: &Proc| match self.settings.sort {
+            Sort::Cpu => p.cpu as f64,
+            Sort::Mem => p.mem as f64,
+            Sort::Gpu => p.gpu as f64,
+            Sort::Vram => p.vram as f64,
+        };
+        let mut procs: Vec<&Proc> = self.snap.procs.iter().collect();
+        procs.sort_by(|a, b| value(b).total_cmp(&value(a)).then(b.mem.cmp(&a.mem)));
+        procs
+    }
+
+    /// Why a card deserves a look right now.
+    pub fn warning(&self, chart: Chart) -> Option<(Tone, &'static str)> {
+        let s = &self.snap;
+        let text = match chart {
+            Chart::Mem if pct(s.mem_used, s.mem_total) >= 90.0 => "Nearly full",
+            // Programs fail to allocate once commit hits its limit, even with RAM to spare.
+            Chart::Mem if pct(s.commit, s.commit_limit) >= 95.0 => self.words.commit_full,
+            Chart::Gpu => match s.gpu.as_ref()? {
+                g if g.temp >= 85 => return Some((Tone::Bad, "Hot")),
+                g => g.limited_by?,
+            },
+            Chart::Vram => {
+                let g = s.gpu.as_ref()?;
+                (pct(g.vram_used, g.vram_total) >= 95.0).then_some("Nearly full")?
+            }
+            Chart::Disk if s.volumes.iter().any(|v| ratio(v.free, v.total) < 0.05) => "Low space",
+            _ => return None,
+        };
+        Some((Tone::Warn, text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{Entry, NamedCauses, Record};
+    use crate::model::{Net, Temp, Volume};
+    use std::io;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Models(Mutex<lm::State>);
+    impl ModelServer for Models {
+        fn state(&self) -> &Mutex<lm::State> {
+            &self.0
+        }
+        fn change(&self, _: String, _: &str, _: bool) {
+            self.0.lock().unwrap().action = None;
+        }
+    }
+    struct Nothing;
+    impl HistoryLog for Nothing {
+        fn load(&mut self, _: u32) -> Vec<Record> {
+            Vec::new()
+        }
+        fn names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn append(&mut self, _: &[Entry], _: &[String], _: u32) -> io::Result<()> {
+            Ok(())
+        }
+        fn causes(&self, _: u32) -> Option<NamedCauses> {
+            None
+        }
+    }
+    struct Saved(Rc<std::cell::Cell<u32>>);
+    impl SettingsStore for Saved {
+        fn load(&self) -> Settings {
+            Settings::default()
+        }
+        fn save(&self, _: &Settings) -> io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+    impl LocalTime for Nothing {
+        fn clock(&self, _: f64, _: bool) -> String {
+            "noon".into()
+        }
+        fn weekday(&self, _: f64) -> String {
+            "Tue 22".into()
+        }
+    }
+
+    fn session() -> (Session, Rc<std::cell::Cell<u32>>) {
+        let saves = Rc::<std::cell::Cell<u32>>::default();
+        let settings = Settings::default();
+        let words =
+            Words { start_at_login: "", commit: "", commit_full: "full", commit_over: "over" };
+        let s = Session::new(Parts {
+            control: Control::new(&settings),
+            models: Arc::new(Models::default()),
+            settings,
+            store: Box::new(Saved(saves.clone())),
+            history: Box::new(Nothing),
+            time: Rc::new(Nothing),
+            words,
+        });
+        (s, saves)
+    }
+
+    fn proc(name: &str, cpu: f32, mem: u64) -> Proc {
+        Proc { name: name.into(), cpu, mem, vram: mem / 2, ..Default::default() }
+    }
+
+    #[test]
+    fn keeps_what_any_user_interface_shows() {
+        let (mut s, saves) = session();
+        let heat = |celsius| Temp { name: "CPU".into(), part: Part::Cpu, celsius, limit: None };
+        for t in [60.0, 80.0, 70.0] {
+            s.on_sample(Snapshot {
+                procs: vec![proc("a", 1.0, 9), proc("lms", 5.0, 2), proc("llama-server", 0.0, 4)],
+                temps: vec![heat(t)],
+                nets: vec![Net { down: 1000.0, ..Default::default() }],
+                volumes: vec![Volume { name: "/".into(), total: 100, free: 4 }],
+                ..Default::default()
+            });
+        }
+        assert_eq!((s.cpu_temp(), s.hottest["CPU"]), (Some(70.0), 80.0));
+        assert_eq!(s.lm_usage().vram, 3);
+        assert!(s.net_total.0 > 0.0);
+        assert_eq!(s.warning(Chart::Disk), Some((Tone::Warn, "Low space")));
+        assert_eq!(s.warning(Chart::Vram), None);
+        assert_eq!(s.sorted_procs()[0].name, "lms");
+        s.settings.sort = Sort::Mem;
+        assert_eq!(s.sorted_procs()[0].name, "a");
+        assert_eq!(saves.get(), 0, "nothing changed yet");
+        s.on_sample(Snapshot::default());
+        s.on_sample(Snapshot::default());
+        assert_eq!(saves.get(), 1, "saved once, with the next reading");
+    }
+
+    #[test]
+    fn limits_move_in_whole_steps() {
+        let (mut s, _) = session();
+        let ram = 1;
+        s.settings.limits.0[ram].at = 90.4;
+        s.nudge_limit(ram, 1.0);
+        assert_eq!(s.settings.limits.0[ram].at, 91.0);
+        s.nudge_limit(ram, -1.0);
+        assert_eq!(s.settings.limits.0[ram].at, 90.0);
+        (0..20).for_each(|_| s.nudge_limit(ram, 1.0));
+        assert_eq!(s.settings.limits.0[ram].at, RULES[ram].max);
+        assert!(s.rules().iter().all(|i| !matches!(RULES[*i].rule, Rule::Heat(_))));
+        assert_eq!(s.rule_title(0), "over");
+    }
+}

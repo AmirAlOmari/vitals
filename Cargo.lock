@@ -5420,14 +5420,32 @@ dependencies = [
  "async-channel",
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
+ "vitals-adapters",
+ "vitals-core",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "vitals-adapters"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
  "ksni",
  "libc",
  "nvml-wrapper",
- "raw-window-handle",
  "serde_json",
  "tungstenite",
+ "vitals-core",
  "windows 0.62.2",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "vitals-core"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
 ]
 
 [[package]]
