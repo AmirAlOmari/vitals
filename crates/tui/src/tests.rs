@@ -9,6 +9,7 @@ use ratatui::crossterm::event::*;
 use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use vitals_core::extras::More;
 use vitals_core::history::{Entry, NamedCauses, Record};
 use vitals_core::lm::{self, Link, Phase};
 use vitals_core::model::*;
@@ -32,6 +33,10 @@ impl HistoryLog for Fake {
     fn causes(&self, _: u32) -> Option<NamedCauses> {
         None
     }
+    fn append_more(&mut self, _: &[More], _: &[String], _: u32) -> io::Result<()> {
+        Ok(())
+    }
+    fn read_more(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
 }
 impl SettingsStore for Fake {
     fn load(&self) -> Settings {
@@ -304,6 +309,47 @@ fn looks_back_with_keys_and_mouse() {
     click(&mut app, tab.x, tab.y);
     assert!(app.detail.is_none() && app.tab == Tab::Temperatures);
     assert!(screen(&mut app, 80, 24).contains("Highest"));
+}
+
+#[test]
+fn shows_every_number_over_time() {
+    use vitals_core::timeline::{Chart, Range};
+    let (mut app, _) = app();
+    for (chart, titles) in [
+        (Chart::Cpu, &["CPU: Clock 4.50 GHz", "CPU: Processes", "CPU: Threads", "CPU: Core 1"][..]),
+        (Chart::Mem, &["Memory: Committed 60.0 GB", "Memory: Cached"]),
+        (Chart::Gpu, &["GPU: Power", "GPU: Clock"]),
+        (Chart::Disk, &["Disk: C: activity", "Disk: C: delay 0.0 ms", "Disk: C: free 30.0 GB"]),
+    ] {
+        app.chart = chart;
+        for title in titles {
+            press(&mut app, KeyCode::Char('n'));
+            let all = screen(&mut app, 170, 45);
+            assert!(all.contains(title), "{title} is missing in\n{all}");
+        }
+        press(&mut app, KeyCode::Char('b'));
+        assert!(!screen(&mut app, 170, 45).contains(titles[titles.len() - 1]));
+        app.session.charts.reset(chart);
+    }
+    // Once around, back to the usual line.
+    app.chart = Chart::Mem;
+    (0..3).for_each(|_| press(&mut app, KeyCode::Char('n')));
+    assert!(screen(&mut app, 170, 45).contains("Memory 78%"));
+
+    app.session.charts.set_range(Range::Day);
+    app.open(Tab::Temperatures);
+    screen(&mut app, 170, 60);
+    press(&mut app, KeyCode::Down);
+    let all = screen(&mut app, 170, 60);
+    assert!(all.contains("100 °C") && all.contains("last 24 hours"), "{all}");
+    let drive = "Drive with a very long name indeed temperature";
+    assert_eq!(app.session.charts.picked(Chart::Temps).unwrap().label, drive);
+    app.session.charts.set_range(Range::Live);
+    screen(&mut app, 170, 60);
+    let at = app.targets.iter().find(|t| t.1 == Target::Chart(Chart::Temps)).unwrap().0;
+    click(&mut app, at.right() - 1, at.y);
+    let all = screen(&mut app, 170, 60);
+    assert!(all.contains("81 °C  ·  now"), "{all}");
 }
 
 #[test]

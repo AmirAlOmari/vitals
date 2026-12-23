@@ -13,8 +13,10 @@ run `vitals` for the window or `vitals-tui` for the [terminal version](#in-the-t
 
 - **Live charts and a week of history.** Switch between Live, 1h, 24h and 7d at the top. On the longer
   ranges the line is the average and the shaded area reaches up to the peaks.
+- **Every number over time.** Click a number, like a temperature, a processor core, the clock, free drive space or
+  LM Studio's reply speed, to see it in the card's chart, live or over the last week. Click it again to go back.
 - **What caused this spike?** Click any point on a chart to see which programs were busiest then.
-- **Temperatures** of everything that has a sensor, with the highest so far and the maker's limit. Switch
+- **Temperatures** of everything that has a sensor, with a chart, the highest and the maker's limit. Switch
   the process list to **Temperatures** to see them.
 - **Alerts** as system notifications, each with its own switch and limit.
 - **LM Studio**: speed, context use, a comparison of your models, reply speed by prompt length, and
@@ -56,7 +58,7 @@ On Windows, the LM Studio numbers and the 24 hours of history are sample data. T
 | `C` `M` `G` `V` | Sort processes by CPU, memory, GPU or VRAM |
 | `Esc` | Close the settings, or go back to live processes |
 
-Hover a chart to read its values. The layout goes from four columns to two to one as the window narrows.
+Hover a chart to read its values, and click a number to see it over time. The layout goes from four columns to two to one as the window narrows.
 `vitals --dump` prints one reading as text (on Windows, add `| more`), and `--tray` starts without a window.
 
 ## In the terminal
@@ -72,14 +74,15 @@ The letters and numbers above do the same here, except `T` and `K`. These are ne
 | Key | Action |
 |---|---|
 | `←` `→` | Look back in time, with the busiest programs of that moment. `Shift` moves faster |
-| `E` | Show the same moment on the next chart |
+| `E` | Go to the next chart, at the same moment. Its title is highlighted |
+| `N` `B` | Show the next or last number in that chart, like the temperature or the clock |
 | `Tab` | Next list: processes, temperatures, requests, models, speed by length |
 | `↑` `↓` | Select in the list |
 | `Enter` | Load or unload the selected model, or open WSL in the process list |
 | `?` | Show all keys |
 | `Q` | Quit |
 
-You can also click charts and lists. The layout adapts to the size, and 80 by 24 characters are enough for
+You can also click charts, lists, and the title of a card for its next number. The layout adapts to the size, and 80 by 24 characters are enough for
 everything.
 
 - **Icons and smooth charts** need a [Nerd Font](https://www.nerdfonts.com). They are on by default on Linux and off on
@@ -151,7 +154,7 @@ to start afresh. Set `VITALS_DATA_DIR` to use another one.
 | File | Contents |
 |---|---|
 | `settings.json` | Your settings |
-| `history\` | A week of readings, about 10 MB, with the names of the busiest programs |
+| `history\` | A week of every number shown, 30 to 40 MB, with the names of the busiest programs |
 | `requests.jsonl` | Model names, token counts and speeds of the last few thousand requests. Never any text |
 | `recording.lock` | Empty. Marks which running copy records |
 

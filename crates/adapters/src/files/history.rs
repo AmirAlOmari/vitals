@@ -1,13 +1,16 @@
 //! The history log: one file of fixed-size records per UTC day, so old days are dropped by deleting
-//! a file. A week takes about 10 MB. Only program names and numbers are stored.
+//! a file. A week takes about 10 MB. Only program names and numbers are stored. All numbers beyond the
+//! main ones are in files of their own, see [`super::more`].
 
+use super::more::MoreFiles;
 use super::recorder::Recorder;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use vitals_core::extras::More;
 use vitals_core::history::{DAY_S, Entry, GROUPS, METRICS, NamedCauses, Record, TOP};
-use vitals_core::ports::HistoryLog;
+use vitals_core::ports::{HistoryLog, MoreItem};
 
 const RECORD: usize = 4 + METRICS * 8 + GROUPS * TOP * 6;
 
@@ -16,6 +19,7 @@ pub struct HistoryFiles {
     recorder: Recorder,
     /// Known once this copy writes. Until then another one may be adding names.
     names: Option<Names>,
+    more: MoreFiles,
 }
 
 /// The names in the file, and how the caller's numbers translate to theirs.
@@ -35,25 +39,35 @@ fn read_names(dir: &Path) -> (Vec<String>, bool) {
     (names, !text.ends_with(b"\n"))
 }
 
+/// Day numbers and paths of the files whose names start with `prefix`, oldest first.
+pub(super) fn days(dir: &Path, prefix: &str) -> Vec<(u32, PathBuf)> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let day = name.strip_prefix(prefix)?.strip_suffix(".bin")?.parse().ok()?;
+            Some((day, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+pub(super) fn forget_before(dir: &Path, prefix: &str, day: u32) {
+    for (_, path) in days(dir, prefix).into_iter().filter(|f| f.0 < day) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 impl HistoryFiles {
     pub fn new(dir: PathBuf, recorder: Recorder) -> Self {
-        Self { dir, recorder, names: None }
+        Self { more: MoreFiles::new(dir.clone()), dir, recorder, names: None }
     }
 
-    /// Day numbers and paths of the files, oldest first.
     fn files(&self) -> Vec<(u32, PathBuf)> {
-        let mut out: Vec<_> = std::fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let day = name.strip_prefix("day-")?.strip_suffix(".bin")?.parse().ok()?;
-                Some((day, e.path()))
-            })
-            .collect();
-        out.sort();
-        out
+        days(&self.dir, "day-")
     }
 
     fn file(&self, day: u32) -> PathBuf {
@@ -61,9 +75,7 @@ impl HistoryFiles {
     }
 
     fn forget_before(&self, day: u32) {
-        for (_, path) in self.files().into_iter().filter(|f| f.0 < day) {
-            let _ = std::fs::remove_file(path);
-        }
+        forget_before(&self.dir, "day-", day);
     }
 
     /// Adds the names that the file doesn't have yet, and returns the caller's numbers in the
@@ -100,6 +112,7 @@ impl HistoryFiles {
 impl HistoryLog for HistoryFiles {
     fn load(&mut self, since: u32) -> Vec<Record> {
         self.forget_before(since / DAY_S);
+        forget_before(&self.dir, super::more::PREFIX, since / DAY_S);
         let mut out = Vec::new();
         for (_, path) in self.files() {
             if let Ok(bytes) = std::fs::read(path) {
@@ -143,6 +156,14 @@ impl HistoryLog for HistoryFiles {
         let names = read_names(&self.dir).0;
         let name = |id: u16| names.get(id as usize).cloned().unwrap_or_default();
         Some(decode(found).causes.map(|g| g.map(|(id, v)| (name(id), v))))
+    }
+
+    fn append_more(&mut self, records: &[More], keys: &[String], since: u32) -> io::Result<()> {
+        if self.recorder.is_us() { self.more.append(records, keys, since) } else { Ok(()) }
+    }
+
+    fn read_more(&self, from: u32, to: u32, f: &mut dyn FnMut(MoreItem)) {
+        self.more.read(from, to, f)
     }
 }
 
@@ -217,7 +238,7 @@ mod tests {
     }
 
     fn open(d: &Dir, now: u32) -> Store {
-        Store::new(Box::new(files(d)), now)
+        Store::new(Box::new(files(d)), now, [3600, DAY_S, 7 * DAY_S])
     }
 
     const NOW: u32 = 20_000 * DAY_S + 40_000;

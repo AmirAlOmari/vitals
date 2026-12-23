@@ -13,8 +13,6 @@ use vitals_core::insight::{CONTEXT_FULL, OFFLINE, Tone};
 use vitals_core::lm::Link;
 use vitals_core::timeline::Chart;
 
-type Format = fn(f32) -> String;
-
 /// What a chart's card says, whatever its size.
 struct Tile {
     title: String,
@@ -65,14 +63,6 @@ fn series(chart: Chart) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-fn scale_and_format(chart: Chart, highest: f32) -> (Scale, Format) {
-    match chart {
-        Chart::Disk => (Scale::rate(highest, 1048576.0), rate),
-        Chart::Net => (Scale::rate(highest, 102400.0), rate),
-        _ => (Scale::percent(), percent),
-    }
-}
-
 impl App {
     fn about(&self, chart: Chart, width: u16) -> Tile {
         let s = &self.session.snap;
@@ -86,7 +76,7 @@ impl App {
         match chart {
             Chart::Cpu => {
                 let ghz = format!("{:.2} GHz", s.ghz);
-                let about = match self.session.cpu_temp().map(degrees) {
+                let about = match self.session.cpu_temp().map(|t| degrees(t.celsius)) {
                     Some(t) => vec![format!("{ghz} · {t}"), t],
                     None => vec![ghz],
                 };
@@ -184,12 +174,15 @@ impl App {
                 let title = "Network".into();
                 Tile { title, value: String::new(), about: Vec::new(), facts: lines }
             }
+            // Neither has a card like the others.
+            Chart::Lm | Chart::Temps => no_gpu(""),
         }
     }
 
     /// The latest values of a chart with two lines.
     fn legend(&self, chart: Chart, width: u16) -> Line<'static> {
-        let metrics = chart.metrics().iter().zip([blue(), orange()]).zip(series(chart));
+        let metrics = self.session.charts.metrics(chart);
+        let metrics = metrics.iter().zip([blue(), orange()]).zip(series(chart));
         let line = |long: bool| {
             let one = |((&metric, color), &(short, name)): ((&usize, Color), &(&str, &str))| {
                 let name = if long { format!("● {name} ") } else { format!("{short} ") };
@@ -202,9 +195,17 @@ impl App {
     }
 
     pub fn tile(&mut self, f: &mut Frame, area: Rect, chart: Chart) {
-        let Tile { title, value, about, mut facts } =
+        let Tile { mut title, mut value, about, mut facts } =
             self.about(chart, area.width.saturating_sub(2));
-        let two = chart.metrics().len() > 1;
+        let charts = &self.session.charts;
+        if let Some(m) = charts.picked(chart) {
+            title = match m.label.strip_prefix(&title) {
+                Some(_) => m.label.clone(),
+                None => format!("{title}: {}", m.label),
+            };
+            value = self.now(chart);
+        }
+        let two = charts.metrics(chart).len() > 1;
         let warning = self.session.warning(chart);
         let warning = warning.map(|(t, text)| Span::styled(text, bold().fg(tone(t))));
         let symbol = icon(match chart {
@@ -214,8 +215,12 @@ impl App {
             Chart::Vram => icon::CHIP,
             Chart::Disk => icon::HARDDISK,
             Chart::Net => icon::ETHERNET,
+            Chart::Lm | Chart::Temps => icon::THERMOMETER,
         });
-        let name = Span::styled(format!(" {symbol}{title} "), dim());
+        // The keys act on this one.
+        let style = if self.chart == chart { bold() } else { dim() };
+        let name = Span::styled(format!(" {symbol}{title} "), style);
+        self.targets.push((Rect { height: 1, ..area }, Target::Title(chart)));
         let mut head = Line::from(vec![name, Span::styled(value.clone(), bold())]);
         if area.height < 3 {
             if two {
@@ -251,10 +256,9 @@ impl App {
         }
     }
 
-    fn chart(&mut self, f: &mut Frame, area: Rect, chart: Chart) {
+    pub fn chart(&mut self, f: &mut Frame, area: Rect, chart: Chart) {
         let t = &self.session.charts;
-        let highest = chart.metrics().iter().map(|m| t.highest(*m)).fold(0.0, f32::max);
-        let (scale, _) = scale_and_format(chart, highest);
+        let scale = t.scale(chart);
         let interval = self.session.interval();
         let labels = area.width >= 22 && area.height >= 2;
         let left = if labels { scale.width as u16 + 1 } else { 0 };
@@ -283,7 +287,8 @@ impl App {
             f.render_widget(Line::styled(c, dim()).right_aligned(), below);
         }
         let colors = [(blue(), deep_blue()), (orange(), deep_orange())];
-        let lines = chart.metrics().iter().zip(colors).map(|(m, (c, deep))| (t.line(*m), c, deep));
+        let metrics = t.metrics(chart);
+        let lines = metrics.iter().zip(colors).map(|(m, (c, deep))| (t.line(*m), c, deep));
         let mark = self.detail.as_ref().and_then(|d| t.back_of(d.t, interval));
         let widget = Plot {
             lines: lines.collect(),
@@ -298,11 +303,15 @@ impl App {
 
     /// The values of a chart at a moment, like the window shows under the mouse.
     pub fn reading(&self, chart: Chart, back: usize) -> Option<String> {
-        let names = series(chart).iter().map(|s| s.1);
-        let lines: Vec<(&str, usize)> = names.zip(chart.metrics().iter().copied()).collect();
-        let (_, format) = scale_and_format(chart, 0.0);
         let s = &self.session;
-        s.charts.reading(&lines, back, format, s.interval(), &*s.time)
+        s.charts.reading(chart, back, s.interval(), &*s.time)
+    }
+
+    /// The latest reading of the number that was picked for a chart.
+    fn now(&self, chart: Chart) -> String {
+        let t = &self.session.charts;
+        let v = t.metrics(chart).first().and_then(|m| t.recent(*m, 1).pop());
+        v.filter(|v| v.is_finite()).map_or("–".into(), t.unit(chart).format())
     }
 
     // ---- LM Studio ----
@@ -328,8 +337,10 @@ impl App {
         f.render_widget(line, area);
     }
 
-    pub fn lm_card(&self, f: &mut Frame, area: Rect) {
-        let title = Line::styled(format!(" {}LM Studio ", icon(icon::ROBOT)), dim());
+    pub fn lm_card(&mut self, f: &mut Frame, area: Rect) {
+        let style = if self.chart == Chart::Lm { bold() } else { dim() };
+        let title = Line::styled(format!(" {}LM Studio ", icon(icon::ROBOT)), style);
+        self.targets.push((Rect { height: 1, ..area }, Target::Title(Chart::Lm)));
         let inner = boxed(f, area, title, vec![self.lm_status().into()]);
         let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
         let lm = &self.session.lm;
@@ -381,6 +392,16 @@ impl App {
         let rest = Rect { y: inner.y + used, height: inner.height - used, ..inner };
         let speeds = lm.speeds(m, inner.width as usize / 2);
         let best = speeds.iter().copied().fold(0.0, f32::max);
+        let picked = self.session.charts.picked(Chart::Lm).map(|m| m.label.clone());
+        if let Some(label) = picked.filter(|_| rest.height >= 3) {
+            let head = Line::from(vec![
+                Span::styled(format!("{label} "), dim()),
+                Span::styled(self.now(Chart::Lm), bold()),
+            ]);
+            f.render_widget(head, Rect { y: rest.y + 1, height: 1, ..rest });
+            let area = Rect { y: rest.y + 2, height: rest.height - 2, ..rest };
+            return self.chart(f, area, Chart::Lm);
+        }
         if rest.height < 3 || speeds.is_empty() {
             return;
         }

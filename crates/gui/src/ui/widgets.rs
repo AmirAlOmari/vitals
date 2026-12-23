@@ -10,6 +10,8 @@ pub const CARD: u32 = 0x16181d;
 pub const EDGE: u32 = 0x24272e;
 pub const GRID: u32 = 0x23262d;
 pub const TRACK: u32 = 0x262a32;
+/// Behind a number that is in a chart, or under the pointer.
+pub const PICKED: u32 = 0x2f3b4d;
 pub const INK: u32 = 0xeceef2;
 pub const INK2: u32 = 0x9aa0ab;
 pub const INK3: u32 = 0x7b818c;
@@ -55,7 +57,7 @@ pub fn card(title: &'static str, right: Option<Div>) -> Div {
         )
 }
 
-pub fn headline(value: String, unit: &'static str, aside: String) -> Div {
+pub fn headline(value: String, unit: &'static str, aside: impl IntoElement) -> Div {
     div()
         .flex()
         .items_end()
@@ -89,13 +91,7 @@ pub fn stat(label: &'static str, value: String, unit: &'static str) -> Div {
         )
 }
 
-pub fn facts<const N: usize>(items: [(&'static str, String); N]) -> Div {
-    div().flex().flex_wrap().gap_x(px(14.)).text_size(px(12.)).children(items.map(|(k, v)| {
-        div().flex().gap(px(5.)).child(div().text_color(rgb(INK3)).child(k)).child(v)
-    }))
-}
-
-pub fn row(label: String, value: String) -> Div {
+pub fn row(label: String, value: impl IntoElement) -> Div {
     div()
         .flex()
         .justify_between()
@@ -232,6 +228,7 @@ pub fn label_width(scale: &Scale) -> Pixels {
     px(match scale.width {
         ..=3 => 30.,
         4 => 34.,
+        5..=7 => 48.,
         _ => 60.,
     })
 }

@@ -47,6 +47,8 @@ pub enum Target {
     Range(Range),
     Tab(Tab),
     Chart(Chart),
+    /// The title of a chart, for its next number.
+    Title(Chart),
     /// The rows of a list, which starts with this one.
     List(Tab, usize),
 }
@@ -193,6 +195,8 @@ impl App {
             'd' => self.session.charts.set_range(Range::Day),
             'w' => self.session.charts.set_range(Range::Week),
             'e' => self.next_chart(),
+            'n' => self.session.charts.next(self.chart, true),
+            'b' => self.session.charts.next(self.chart, false),
             's' => self.overlay = Some(Overlay::Settings { row: 0, kept: (self.keeps_settings)() }),
             '?' => self.overlay = Some(Overlay::Keys),
             _ => {}
@@ -246,8 +250,8 @@ impl App {
 
     /// Looks at the same moment from another chart, which has its own peak nearby.
     fn next_chart(&mut self) {
-        let i = Chart::ALL.iter().position(|c| *c == self.chart).unwrap_or(0);
-        self.chart = Chart::ALL[(i + 1) % Chart::ALL.len()];
+        let mut charts = Chart::ALL.into_iter().chain([Chart::Lm]).cycle();
+        self.chart = charts.find(|c| *c == self.chart).and(charts.next()).unwrap_or(Chart::Cpu);
         let interval = self.session.interval();
         let back = self.detail.as_ref().and_then(|d| self.session.charts.back_of(d.t, interval));
         self.explain(self.chart, back.unwrap_or(0));
@@ -330,6 +334,10 @@ impl App {
                 match target {
                     Target::Range(r) => self.session.charts.set_range(r),
                     Target::Tab(t) => self.open(t),
+                    Target::Title(c) => {
+                        self.chart = c;
+                        self.session.charts.next(c, true);
+                    }
                     Target::Chart(c) => {
                         let slots = self.session.charts.slots();
                         self.explain(c, plot::slot_at(at.x - area.x, area.width, slots));

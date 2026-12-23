@@ -1,6 +1,8 @@
 //! A week of readings, plus which programs were behind each peak. One record covers ten seconds.
 
+use super::extras::Extras;
 use super::ports::HistoryLog;
+use super::timeline::Line;
 use std::collections::{HashMap, VecDeque};
 
 /// CPU, memory, GPU, VRAM, disk read, disk write, network down, network up.
@@ -50,6 +52,7 @@ pub struct Store {
     /// Records that are not in the log yet.
     pending: Vec<Entry>,
     open: Option<Bucket>,
+    more: Extras,
 }
 
 struct Bucket {
@@ -72,7 +75,8 @@ pub fn group_of(metric: usize) -> Option<usize> {
 }
 
 impl Store {
-    pub fn new(mut log: Box<dyn HistoryLog>, now: u32) -> Self {
+    /// `spans` are the ranges that all other numbers are ready to be shown for, in seconds.
+    pub fn new(mut log: Box<dyn HistoryLog>, now: u32, spans: [u32; 3]) -> Self {
         let records = log.load(now.saturating_sub(KEEP_DAYS * DAY_S)).into();
         let mut names = log.names();
         if names.is_empty() {
@@ -80,8 +84,46 @@ impl Store {
             names.push(String::new());
         }
         let ids = names.iter().enumerate().map(|(i, n)| (n.clone(), i as u16)).collect();
-        Self { log, records, names, ids, pending: Vec::new(), open: None }
+        let more = Extras::new(spans);
+        Self { log, records, names, ids, pending: Vec::new(), open: None, more }
     }
+
+    // ---- all numbers but the main ones ----
+
+    /// The number that stands for a key from [`crate::metrics`].
+    pub fn key(&mut self, key: &str) -> usize {
+        self.more.id(key)
+    }
+
+    pub fn find_key(&self, key: &str) -> Option<usize> {
+        self.more.find(key)
+    }
+
+    pub fn keys(&self) -> &[String] {
+        &self.more.keys
+    }
+
+    pub fn push_more(&mut self, now: u32, values: &[(usize, f32)]) {
+        let keep = now.saturating_sub(KEEP_DAYS * DAY_S);
+        self.more.push(now - now % STEP_S, values, &mut *self.log, keep);
+    }
+
+    /// Has to happen once before [`Store::more_line`].
+    pub fn load_more(&mut self, now: u32) {
+        self.more.load(&*self.log, now.saturating_sub(KEEP_DAYS * DAY_S));
+    }
+
+    pub fn more_line(&self, id: usize, range: usize, end: u32) -> Line {
+        self.more.line(id, range, end)
+    }
+
+    /// Like [`Store::peak`].
+    pub fn more_peak(&mut self, id: usize, from: u32, to: u32) -> Option<(u32, Causes)> {
+        let t = self.more.peak(&*self.log, id, from, to)?;
+        Some((t, self.causes_at(t)?))
+    }
+
+    // ---- the main ones ----
 
     fn flush(&mut self) {
         let Some(last) = self.pending.last() else { return };
@@ -163,6 +205,8 @@ impl Store {
     pub fn finish(&mut self) {
         self.close_bucket();
         self.flush();
+        let last = self.records.back().map_or(0, |r| r.t);
+        self.more.finish(&mut *self.log, last.saturating_sub(KEEP_DAYS * DAY_S));
     }
 
     /// Readings from `end - span` to `end`, squeezed into `slots`.
@@ -195,13 +239,19 @@ impl Store {
             .filter(|r| r.t >= from && r.t < to && r.max[metric].is_finite())
             .max_by(|a, b| a.max[metric].total_cmp(&b.max[metric]))?
             .t;
+        Some((t, self.causes_at(t)?))
+    }
+
+    fn causes_at(&mut self, t: u32) -> Option<Causes> {
         let recent = self.pending.iter().find(|p| p.record.t == t).map(|p| p.causes);
-        let causes = match recent {
-            Some(c) => c,
+        match recent {
+            Some(c) => Some(c),
             // Numbered anew, because another copy of Vitals may have written them.
-            None => self.log.causes(t)?.map(|g| g.map(|(name, v)| (self.intern(&name), v))),
-        };
-        Some((t, causes))
+            None => {
+                let named = self.log.causes(t)?;
+                Some(named.map(|g| g.map(|(name, v)| (self.intern(&name), v))))
+            }
+        }
     }
 }
 

@@ -18,6 +18,7 @@ use settings_panel::LimitEdit;
 use std::collections::HashMap;
 use std::rc::Rc;
 use vitals_core::format::*;
+use vitals_core::metrics::temp_key;
 use vitals_core::model::Snapshot;
 use vitals_core::ports::*;
 use vitals_core::session::Session;
@@ -500,48 +501,77 @@ impl Vitals {
     }
 
     /// The coloured note in the corner of a card, if there is cause for one.
-    fn alert(&self, chart: Chart) -> Option<Div> {
-        self.session.warning(chart).map(|(t, text)| pill(tone(t), text))
+    /// A warning, or which number the chart shows.
+    fn beside_title(&self, chart: Chart, cx: &mut Context<Self>) -> Option<Div> {
+        let warning = self.session.warning(chart).map(|(t, text)| pill(tone(t), text));
+        let both = [self.chip(chart, cx), warning];
+        both.iter().any(Option::is_some).then(|| {
+            div().min_w_0().flex().items_center().gap(px(8.)).children(both.into_iter().flatten())
+        })
     }
 
     fn cpu(&mut self, cx: &mut Context<Self>) -> Div {
         let s = &self.session.snap;
-        let mut about = format!("{:.2} GHz", s.ghz);
-        if let Some(t) = self.session.cpu_temp() {
-            about += &format!("  ·  {}", degrees(t));
-        }
+        let clock = self.number(Chart::Cpu, "clock", format!("{:.2} GHz", s.ghz), cx);
+        let about =
+            div().flex().gap(px(6.)).child(clock).children(self.session.cpu_temp().map(|t| {
+                let temp = self.number(Chart::Cpu, &temp_key(&t.name), degrees(t.celsius), cx);
+                div().flex().gap(px(6.)).child("·").child(temp)
+            }));
         let head = headline(format!("{:.0}", s.cpu), "%", about);
-        let foot = facts([
-            ("Processes", s.processes.to_string()),
-            ("Threads", thousands(s.threads as u64)),
-        ]);
-        let cores = div().h(px(26.)).flex().gap(px(2.)).children(s.cores.iter().map(|&c| {
-            div()
-                .flex_1()
-                .h_full()
-                .rounded(px(2.))
-                .bg(rgb(TRACK))
-                .flex()
-                .flex_col()
-                .justify_end()
-                .child(
-                    div().w_full().h(relative((c / 100.0).max(0.03))).rounded(px(2.)).bg(rgb(BLUE)),
-                )
-        }));
-        let plot = self.plot(Chart::Cpu, &[("", BLUE)], Scale::percent(), percent, cx);
-        card("CPU", None).child(head).child(plot).child(cores).child(foot)
+        let counts = [
+            ("Processes", s.processes.to_string(), "processes"),
+            ("Threads", thousands(s.threads as u64), "threads"),
+        ];
+        let foot = self.facts(Chart::Cpu, counts, cx);
+        let shown = self.session.charts.picked(Chart::Cpu).map(|m| m.key.clone());
+        let cores = div().h(px(26.)).flex().gap(px(2.)).children(s.cores.iter().enumerate().map(
+            |(i, &c)| {
+                let key = format!("core/{}", i + 1);
+                let on = shown.as_ref() == Some(&key);
+                div()
+                    .id(("core", i))
+                    .cursor_pointer()
+                    .when(on, |d| d.border_1().border_color(rgb(INK)))
+                    .hover(|s| s.bg(rgb(PICKED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session.charts.toggle(Chart::Cpu, &key);
+                        cx.notify();
+                    }))
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(2.))
+                    .bg(rgb(TRACK))
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(relative((c / 100.0).max(0.03)))
+                            .rounded(px(2.))
+                            .bg(rgb(BLUE)),
+                    )
+            },
+        ));
+        let plot = self.plot(Chart::Cpu, cx);
+        card("CPU", self.beside_title(Chart::Cpu, cx))
+            .child(head)
+            .child(plot)
+            .child(cores)
+            .child(foot)
     }
 
     fn memory(&mut self, cx: &mut Context<Self>) -> Div {
         let s = &self.session.snap;
         let p = pct(s.mem_used, s.mem_total);
         let used = format!("{} of {}", gb(s.mem_used), gb(s.mem_total));
-        let foot = facts([
-            (self.session.words.commit, format!("{} / {}", gb_n(s.commit), gb(s.commit_limit))),
-            ("Cached", gb(s.mem_cached)),
-        ]);
-        let plot = self.plot(Chart::Mem, &[("", BLUE)], Scale::percent(), percent, cx);
-        card("Memory", self.alert(Chart::Mem))
+        let commit = format!("{} / {}", gb_n(s.commit), gb(s.commit_limit));
+        let more =
+            [(self.session.words.commit, commit, "commit"), ("Cached", gb(s.mem_cached), "cached")];
+        let foot = self.facts(Chart::Mem, more, cx);
+        let plot = self.plot(Chart::Mem, cx);
+        card("Memory", self.beside_title(Chart::Mem, cx))
             .child(headline(format!("{p:.0}"), "%", used))
             .child(plot)
             .child(foot)
@@ -552,16 +582,24 @@ impl Vitals {
             return card("GPU", None).child(empty("No supported GPU found."));
         };
         // A card that is asleep doesn't say how warm it is.
-        let about =
-            if g.temp > 0 { format!("{}  ·  {} °C", g.name, g.temp) } else { g.name.clone() };
+        let temp = self.session.gpu_temp().filter(|_| g.temp > 0).map(|t| {
+            let temp = self.number(Chart::Gpu, &temp_key(&t.name), degrees(t.celsius), cx);
+            div().flex_none().flex().gap(px(6.)).child("·").child(temp)
+        });
+        let about = div()
+            .flex()
+            .gap(px(6.))
+            .child(div().min_w_0().truncate().child(g.name.clone()))
+            .children(temp);
         let head = headline(format!("{:.0}", g.util), "%", about);
-        let foot = facts([
-            ("Power", power(g.watts, g.watts_limit)),
-            ("Clock", format!("{} MHz", thousands(g.core_mhz as u64))),
-            ("Fan", g.fan.map_or("n/a".into(), |f| format!("{f}%"))),
-        ]);
-        let plot = self.plot(Chart::Gpu, &[("", BLUE)], Scale::percent(), percent, cx);
-        card("GPU", self.alert(Chart::Gpu)).child(head).child(plot).child(foot)
+        let more = [
+            ("Power", power(g.watts, g.watts_limit), "gpu/power"),
+            ("Clock", format!("{} MHz", thousands(g.core_mhz as u64)), "gpu/clock"),
+            ("Fan", g.fan.map_or("n/a".into(), |f| format!("{f}%")), "gpu/fan"),
+        ];
+        let foot = self.facts(Chart::Gpu, more, cx);
+        let plot = self.plot(Chart::Gpu, cx);
+        card("GPU", self.beside_title(Chart::Gpu, cx)).child(head).child(plot).child(foot)
     }
 
     fn vram(&mut self, cx: &mut Context<Self>) -> Div {
@@ -587,24 +625,31 @@ impl Vitals {
             .flex_wrap()
             .gap_x(px(12.))
             .text_size(px(12.))
-            .child(key(BLUE, "LM Studio", gb(lm)))
-            .child(key(0x6b7280, "Other", gb(g.vram_used - lm)))
+            .child(self.number(Chart::Vram, "vram/lm", key(BLUE, "LM Studio", gb(lm)), cx))
+            .child(self.number(
+                Chart::Vram,
+                "vram/other",
+                key(0x6b7280, "Other", gb(g.vram_used - lm)),
+                cx,
+            ))
             .when_some(g.reserved, |d, r| {
                 d.child(
                     div().text_color(rgb(INK2)).child(format!("{} set aside, rest is RAM", gb(r))),
                 )
             });
-        let plot = self.plot(Chart::Vram, &[("", BLUE)], Scale::percent(), percent, cx);
-        card(if g.reserved.is_some() { "GPU memory" } else { "VRAM" }, self.alert(Chart::Vram))
-            .child(headline(format!("{p:.0}"), "%", used))
-            .child(plot)
-            .child(bar)
-            .child(legend)
+        let plot = self.plot(Chart::Vram, cx);
+        card(
+            if g.reserved.is_some() { "GPU memory" } else { "VRAM" },
+            self.beside_title(Chart::Vram, cx),
+        )
+        .child(headline(format!("{p:.0}"), "%", used))
+        .child(plot)
+        .child(bar)
+        .child(legend)
     }
 
     fn disk(&mut self, cx: &mut Context<Self>) -> Div {
         let t = &self.session.charts;
-        let scale = Scale::rate(t.highest(READ).max(t.highest(WRITE)), 1048576.0);
         let legend = div()
             .flex()
             .flex_wrap()
@@ -612,11 +657,13 @@ impl Vitals {
             .child(key(BLUE, "Read", rate(t.last(READ))))
             .child(key(ORANGE, "Write", rate(t.last(WRITE))));
         let disks = self.session.snap.disks.iter().map(|d| {
-            row(
-                format!("{} activity", d.name),
-                format!("{:.0}% busy  ·  {:.1} ms", d.active, d.latency_ms),
-            )
+            let (busy, delay) = (format!("busy/{}", d.name), format!("delay/{}", d.name));
+            let busy = self.number(Chart::Disk, &busy, format!("{:.0}% busy", d.active), cx);
+            let delay = self.number(Chart::Disk, &delay, format!("{:.1} ms", d.latency_ms), cx);
+            let both = div().flex().gap(px(6.)).child(busy).child("·").child(delay);
+            row(format!("{} activity", d.name), both)
         });
+        let disks: Vec<_> = disks.collect();
         let volumes = self.session.snap.volumes.iter().map(|v| {
             let used = 1.0 - ratio(v.free, v.total);
             let color = if used > 0.95 { WARN } else { BLUE };
@@ -624,9 +671,18 @@ impl Vitals {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(row(format!("{} space", v.name), format!("{} free", gb(v.free))))
+                .child(row(
+                    format!("{} space", v.name),
+                    self.number(
+                        Chart::Disk,
+                        &format!("free/{}", v.name),
+                        format!("{} free", gb(v.free)),
+                        cx,
+                    ),
+                ))
                 .child(meter(used, color))
         });
+        let volumes: Vec<_> = volumes.collect();
         let details = div()
             .flex()
             .flex_col()
@@ -634,14 +690,12 @@ impl Vitals {
             .text_size(px(12.))
             .children(disks)
             .children(volumes);
-        let lines = [("Read", BLUE), ("Write", ORANGE)];
-        let plot = self.plot(Chart::Disk, &lines, scale, rate, cx);
-        card("Disk", self.alert(Chart::Disk)).child(legend).child(plot).child(details)
+        let plot = self.plot(Chart::Disk, cx);
+        card("Disk", self.beside_title(Chart::Disk, cx)).child(legend).child(plot).child(details)
     }
 
     fn network(&mut self, cx: &mut Context<Self>) -> Div {
         let t = &self.session.charts;
-        let scale = Scale::rate(t.highest(DOWN).max(t.highest(UP)), 102400.0);
         let legend = div()
             .flex()
             .flex_wrap()
@@ -657,12 +711,11 @@ impl Vitals {
             .children(links)
             .child(row("Received".into(), bytes(self.session.net_total.0)))
             .child(row("Sent".into(), bytes(self.session.net_total.1)));
-        let lines = [("Down", BLUE), ("Up", ORANGE)];
-        let plot = self.plot(Chart::Net, &lines, scale, rate, cx);
+        let plot = self.plot(Chart::Net, cx);
         card("Network", None).child(legend).child(plot).child(details)
     }
 
-    fn processes(&self, cx: &mut Context<Self>) -> Div {
+    fn processes(&mut self, cx: &mut Context<Self>) -> Div {
         if let Some(d) = &self.detail {
             return self.busy_card(d, cx);
         }
@@ -676,7 +729,7 @@ impl Vitals {
         });
         let card = card("Details", Some(div().flex().gap(px(2.)).children(tabs)));
         if self.show_temps {
-            return self.temperatures(card);
+            return self.temperatures(card, cx);
         }
         let head = |label: &'static str, sort: Sort| {
             let on = self.session.settings.sort == sort;
@@ -748,25 +801,38 @@ impl Vitals {
         )
     }
 
-    fn temperatures(&self, card: Div) -> Div {
+    fn temperatures(&mut self, card: Div, cx: &mut Context<Self>) -> Div {
         let cpu_off = self.os.cpu_temp.as_ref().is_some_and(|x| matches!(x.state(), Extra::Off(_)));
         if self.session.snap.temps.is_empty() {
             return card.child(empty("No temperature sensors found."));
         }
+        let plot = div().h(px(88.)).flex_none().flex().child(self.plot(Chart::Temps, cx));
+        let shown = self.session.charts.picked(Chart::Temps).map(|m| m.key.clone());
         let header = table_row()
             .text_color(rgb(INK3))
             .child(name_cell().child("Part"))
             .children(["Now", "Highest", "Limit"].map(|label| cell().child(label)));
         let rows = self.session.snap.temps.iter().map(|t| {
             let color = |v: f32| rgb(if t.limit.is_some_and(|l| v >= l) { WARN } else { INK });
-            let top = self.session.hottest.get(&t.name).copied().unwrap_or(t.celsius);
+            let top = self.session.highest_temp(t);
+            let key = temp_key(&t.name);
             table_row()
+                .id(SharedString::from(key.clone()))
+                .cursor_pointer()
+                .rounded(px(4.))
+                .when(shown.as_ref() == Some(&key), |d| d.bg(rgb(PICKED)))
+                .hover(|s| s.bg(rgb(PICKED)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.session.charts.show(Chart::Temps, &key);
+                    cx.notify();
+                }))
                 .child(name_cell().truncate().child(t.name.clone()))
                 .child(cell().text_color(color(t.celsius)).child(degrees(t.celsius)))
                 .child(cell().text_color(color(top)).child(degrees(top)))
                 .child(cell().text_color(rgb(INK3)).child(t.limit.map_or("–".into(), degrees)))
         });
-        card.child(header).child(
+        let rows: Vec<_> = rows.collect();
+        card.child(plot).child(header).child(
             div()
                 .id("temperature-list")
                 .flex_1()
@@ -775,9 +841,7 @@ impl Vitals {
                 .flex()
                 .flex_col()
                 .children(rows)
-                .child(list_note(
-                    "Highest since Vitals started. Limit is where the maker warns.".into(),
-                ))
+                .child(list_note(self.session.temps_note().into()))
                 .when(cpu_off, |d| {
                     d.child(list_note("The CPU's is optional. Turn it on in the settings.".into()))
                 }),
@@ -898,11 +962,12 @@ impl Render for Vitals {
         let bottom = div()
             .flex()
             .gap(px(10.))
-            .when(cols == 4, |d| d.flex_1().min_h(px(200.)))
+            // Temperatures come with a chart.
+            .when(cols == 4, |d| d.flex_1().min_h(px(if self.show_temps { 300. } else { 200. })))
             .when(cols < 4, |d| d.flex_col().flex_none())
             .child(
                 self.processes(cx)
-                    .when(cols < 4, |d| d.h(px(320.)))
+                    .when(cols < 4, |d| d.h(px(if self.show_temps { 370. } else { 320. })))
                     .when(cols == 4, |d| d.flex_1()),
             )
             .child(

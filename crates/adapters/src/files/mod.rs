@@ -1,6 +1,7 @@
 //! Everything Vitals keeps on disk, all in one folder.
 
 pub mod history;
+mod more;
 pub mod recorder;
 pub mod requests;
 pub mod settings;

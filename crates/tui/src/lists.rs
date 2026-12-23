@@ -10,10 +10,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use vitals_core::format::*;
 use vitals_core::insight::{ModelLine, Tone};
+use vitals_core::metrics::temp_key;
 use vitals_core::model::Proc;
 use vitals_core::ports::Extra;
 use vitals_core::settings::Sort;
-use vitals_core::timeline::Detail;
+use vitals_core::timeline::{Chart, Detail};
 
 /// A sentence instead of content.
 pub fn say(f: &mut Frame, area: Rect, text: &str) {
@@ -90,7 +91,10 @@ impl App {
         } else {
             title.spans.push(label(shown, chosen()));
         }
-        let inner = boxed(f, area, title, Vec::new());
+        let mut inner = boxed(f, area, title, Vec::new());
+        if shown == Tab::Temperatures && inner.height >= 13 && inner.width >= 22 {
+            inner = self.temperature_chart(f, inner);
+        }
         let list = match shown {
             Tab::Processes => Ok(self.processes()),
             Tab::Temperatures => self.temperatures(),
@@ -105,6 +109,17 @@ impl App {
                 say(f, inner, &why);
             }
         }
+    }
+
+    /// The selected temperature over time. Returns the room below.
+    fn temperature_chart(&mut self, f: &mut Frame, area: Rect) -> Rect {
+        let temps = &self.session.snap.temps;
+        let selected = self.selected[Tab::Temperatures as usize];
+        let Some(t) = temps.get(selected).or(temps.last()) else { return area };
+        self.session.charts.show(Chart::Temps, &temp_key(&t.name));
+        let height = (area.height / 2).min(12);
+        self.chart(f, Rect { height, ..area }, Chart::Temps);
+        Rect { y: area.y + height, height: area.height - height, ..area }
     }
 
     fn list(&mut self, f: &mut Frame, area: Rect, tab: Tab, list: List) {
@@ -211,12 +226,11 @@ impl App {
                 let cell = right(degrees(v));
                 if hot { cell.style(tone(Tone::Warn)) } else { cell }
             };
-            let top = self.session.hottest.get(&t.name).copied().unwrap_or(t.celsius);
+            let top = self.session.highest_temp(t);
             let limit = or_dash(t.limit.map(degrees)).style(dim());
             Row::new([Cell::from(t.name.clone()), show(t.celsius), show(top), limit])
         });
-        let mut notes =
-            vec!["Highest since Vitals started. Limit is where the maker warns.".to_string()];
+        let mut notes = vec![self.session.temps_note().to_string()];
         if self.os.cpu_temp.as_ref().is_some_and(|x| matches!(x.state(), Extra::Off(_))) {
             notes.push("The CPU's is optional. Turn it on in the settings (s).".into());
         }
@@ -367,7 +381,10 @@ impl App {
         let back = s.charts.back_of(d.t, s.interval());
         let mut lines = vec![Line::styled(d.title(&*s.time), bold())];
         if let Some(r) = back.and_then(|b| self.reading(d.chart, b)) {
-            let name = format!("{} ", self.chart_name(d.chart));
+            let name = match self.chart_name(d.chart) {
+                "" => String::new(),
+                name => format!("{name} "),
+            };
             lines.push(Line::from(vec![Span::styled(name, dim()), r.into()]));
         }
         if let Some(n) = d.note().filter(|_| inner.height >= 12) {
@@ -385,7 +402,7 @@ impl App {
             let y = rest.y + (i / across * 5) as u16;
             let at = columns(Rect { y, height: 5, ..rest }, across)[i % across];
             let at = Rect { width: at.width.saturating_sub(2), ..at }.intersection(rest);
-            let own = i == 0 && d.chart.group().is_some();
+            let own = i == 0 && d.group.is_some();
             let mut lines = vec![Line::styled(title, if own { bold() } else { dim() })];
             if rows.is_empty() {
                 lines.push(Line::styled("nothing", dim()));
@@ -399,8 +416,12 @@ impl App {
         }
     }
 
-    fn chart_name(&self, chart: vitals_core::timeline::Chart) -> &'static str {
-        use vitals_core::timeline::Chart::*;
+    fn chart_name(&self, chart: Chart) -> &'static str {
+        use Chart::*;
+        // The reading names it by itself then.
+        if self.session.charts.picked(chart).is_some() {
+            return "";
+        }
         match chart {
             Cpu => "CPU",
             Mem => "Memory",
@@ -408,6 +429,7 @@ impl App {
             Vram => "VRAM",
             Disk => "Disk",
             Net => "Network",
+            Lm | Temps => "",
         }
     }
 }

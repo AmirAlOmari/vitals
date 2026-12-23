@@ -11,11 +11,12 @@ use crate::alerts::{Alert, RULES, Readings, Rule, Watcher};
 use crate::format::{pct, ratio};
 use crate::insight::Tone;
 use crate::lm;
-use crate::model::{Part, Proc, Snapshot};
+use crate::metrics;
+use crate::model::{Part, Proc, Snapshot, Temp};
 use crate::ports::*;
 use crate::sampler::Control;
 use crate::settings::{Settings, Sort};
-use crate::timeline::{Chart, Timeline};
+use crate::timeline::{Chart, Range, Timeline};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -63,7 +64,7 @@ impl Session {
             words: p.words,
             lm: Default::default(),
             snap: Default::default(),
-            charts: Timeline::new(p.history),
+            charts: Timeline::new(p.history, p.words.commit),
             hottest: HashMap::new(),
             net_total: (0.0, 0.0),
             saved: p.settings.clone(),
@@ -79,7 +80,6 @@ impl Session {
     pub fn on_sample(&mut self, s: Snapshot) -> Vec<Alert> {
         let dt = self.last_sample.elapsed().as_secs_f64();
         self.last_sample = Instant::now();
-        self.charts.push(&s);
         let (down, up) = s.nets.iter().fold((0.0, 0.0), |a, n| (a.0 + n.down, a.1 + n.up));
         self.net_total.0 += down * dt;
         self.net_total.1 += up * dt;
@@ -89,6 +89,8 @@ impl Session {
         }
         self.snap = s;
         self.refresh_models();
+        let usage = self.snap.procs.iter().any(is_lm_studio).then(|| self.lm_usage());
+        self.charts.push(&self.snap, &self.lm, usage.as_ref());
         self.save_settings();
         self.alerts()
     }
@@ -222,10 +224,7 @@ impl Session {
     pub fn lm_usage(&self) -> Proc {
         let mut out = Proc::default();
         for p in &self.snap.procs {
-            if matches!(
-                p.name.as_str(),
-                "LM Studio" | "lm-studio" | "llmster" | "llama-server" | "lms"
-            ) {
+            if is_lm_studio(p) {
                 out.cpu += p.cpu;
                 out.vram += p.vram;
                 out.shared_gpu += p.shared_gpu;
@@ -235,8 +234,31 @@ impl Session {
         out
     }
 
-    pub fn cpu_temp(&self) -> Option<f32> {
-        self.snap.temps.iter().find(|t| t.part == Part::Cpu).map(|t| t.celsius)
+    pub fn cpu_temp(&self) -> Option<&Temp> {
+        self.snap.temps.iter().find(|t| t.part == Part::Cpu)
+    }
+
+    pub fn gpu_temp(&self) -> Option<&Temp> {
+        self.snap.temps.iter().find(|t| t.part == Part::Gpu)
+    }
+
+    /// The highest temperature of a part, in the time the charts show.
+    pub fn highest_temp(&self, t: &Temp) -> f32 {
+        let highest = match self.charts.range {
+            Range::Live => self.hottest.get(&t.name).copied(),
+            _ => self.charts.highest_of(&metrics::temp_key(&t.name)),
+        };
+        highest.unwrap_or(t.celsius).max(t.celsius)
+    }
+
+    /// What the highest temperatures and the limits mean.
+    pub fn temps_note(&self) -> &'static str {
+        match self.charts.range {
+            Range::Live => "Highest since Vitals started. Limit is where the maker warns.",
+            Range::Hour => "Highest in the last hour. Limit is where the maker warns.",
+            Range::Day => "Highest in the last 24 hours. Limit is where the maker warns.",
+            Range::Week => "Highest in the last 7 days. Limit is where the maker warns.",
+        }
     }
 
     /// All programs, in the chosen order.
@@ -274,11 +296,16 @@ impl Session {
     }
 }
 
+fn is_lm_studio(p: &Proc) -> bool {
+    matches!(p.name.as_str(), "LM Studio" | "lm-studio" | "llmster" | "llama-server" | "lms")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extras::More;
     use crate::history::{Entry, NamedCauses, Record};
-    use crate::model::{Net, Temp, Volume};
+    use crate::model::{Net, Volume};
     use std::io;
     use std::sync::Mutex;
 
@@ -306,6 +333,10 @@ mod tests {
         fn causes(&self, _: u32) -> Option<NamedCauses> {
             None
         }
+        fn append_more(&mut self, _: &[More], _: &[String], _: u32) -> io::Result<()> {
+            Ok(())
+        }
+        fn read_more(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
     }
     struct Saved(Rc<std::cell::Cell<u32>>);
     impl SettingsStore for Saved {
@@ -360,7 +391,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!((s.cpu_temp(), s.hottest["CPU"]), (Some(70.0), 80.0));
+        assert_eq!(s.cpu_temp().map(|t| (t.celsius, s.highest_temp(t))), Some((70.0, 80.0)));
         assert_eq!(s.lm_usage().vram, 3);
         assert!(s.net_total.0 > 0.0);
         assert_eq!(s.warning(Chart::Disk), Some((Tone::Warn, "Low space")));

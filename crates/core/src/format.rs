@@ -147,6 +147,19 @@ impl Scale {
         Self { max: top * unit, ticks, width: 9 }
     }
 
+    pub fn bytes(v: f32) -> Self {
+        let (unit, name) = if v as f64 >= GIB { (GIB as f32, " GB") } else { (1048576.0, " MB") };
+        let scale = Self::with_unit((v / unit).max(1.0), name, 7);
+        Self { max: scale.max * unit, ..scale }
+    }
+
+    /// `width` is how long labels of this kind usually get.
+    pub fn with_unit(v: f32, unit: &str, width: usize) -> Self {
+        let max = round_top(v);
+        let label = |v: f32| format!("{}{unit}", tick(v));
+        Self { max, ticks: [label(max), label(max / 2.0), "0".into()], width }
+    }
+
     pub fn count(v: f32) -> Self {
         let max = round_top(v.max(1.0));
         Self { max, ticks: [tick(max), tick(max / 2.0), "0".into()], width: 3 }
