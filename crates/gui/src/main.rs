@@ -20,6 +20,9 @@ fn main() {
     if let Some(code) = os::run_as_helper() {
         std::process::exit(code);
     }
+    if std::env::args().any(|a| a == "--version") {
+        return println!("Vitals {}", vitals_core::VERSION);
+    }
     if std::env::args().any(|a| a == "--dump") {
         return println!("{}", vitals_adapters::dump());
     }

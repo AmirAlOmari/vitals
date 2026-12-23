@@ -5,9 +5,15 @@ in the terminal. Built with Rust, [GPUI](https://gpui.rs) and [Ratatui](https://
 
 ![Vitals on Windows, showing live readings and the busiest programs](docs/live.png)
 
-There is no installer. [Build it](#build), or take the latest one from the
-[builds on GitHub](https://github.com/AmirAlOmari/vitals/actions/workflows/build.yml) (needs a GitHub account), then
-run `vitals` for the window or `vitals-tui` for the [terminal version](#in-the-terminal). It doesn't need admin rights. The [CPU temperature on Windows](#temperatures) is optional and does.
+**Download the latest version** for
+[Windows](https://github.com/AmirAlOmari/vitals/releases/latest/download/vitals-windows-x64.zip) or
+[Linux](https://github.com/AmirAlOmari/vitals/releases/latest/download/vitals-linux-x64.tar.gz), or [build it](#build).
+There is no installer: unpack it, then run `vitals` for the window or `vitals-tui` for the
+[terminal version](#in-the-terminal). It doesn't need admin rights. The
+[CPU temperature on Windows](#temperatures) is optional and does.
+
+Every change to `main` becomes a [release](https://github.com/AmirAlOmari/vitals/releases). The programs aren't
+signed, so Windows may warn you the first time you start one.
 
 ## What it does
 
@@ -60,6 +66,7 @@ On Windows, the LM Studio numbers and the 24 hours of history are sample data. T
 
 Hover a chart to read its values, and click a number to see it over time. The layout goes from four columns to two to one as the window narrows.
 `vitals --dump` prints one reading as text (on Windows, add `| more`), and `--tray` starts without a window.
+`--version` prints the version.
 
 ## In the terminal
 
@@ -222,7 +229,7 @@ and Arch:
 sudo pacman -S --needed base-devel rust wayland libxkbcommon libxkbcommon-x11 libxcb fontconfig vulkan-icd-loader
 ```
 
-To get the window into the application menu with its icon:
+To get the window into the application menu with its icon (in a download, all three files are in the same folder):
 
 ```bash
 install -Dm755 target/release/vitals ~/.local/bin/vitals
