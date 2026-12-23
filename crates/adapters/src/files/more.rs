@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use vitals_core::extras::{More, Pair};
 use vitals_core::history::DAY_S;
-use vitals_core::ports::MoreItem;
+use vitals_core::ports::{MoreItem, MoreLog};
 
 pub const PREFIX: &str = "more-";
 
@@ -41,17 +41,6 @@ impl MoreFiles {
         self.dir.join(format!("{PREFIX}{day}.bin"))
     }
 
-    pub fn read(&self, from: u32, to: u32, f: &mut dyn FnMut(MoreItem)) {
-        for (day, path) in days(&self.dir, PREFIX) {
-            if day >= from / DAY_S
-                && day <= to / DAY_S
-                && let Ok(bytes) = std::fs::read(path)
-            {
-                parse(&bytes, day, f);
-            }
-        }
-    }
-
     pub fn append(&mut self, all: &[More], keys: &[String], keep_since: u32) -> io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         for records in all.chunk_by(|a, b| a.t / DAY_S == b.t / DAY_S) {
@@ -73,6 +62,19 @@ impl MoreFiles {
             self.writing = Some(w);
         }
         Ok(())
+    }
+}
+
+impl MoreLog for MoreFiles {
+    fn read(&self, from: u32, to: u32, f: &mut dyn FnMut(MoreItem)) {
+        for (day, path) in days(&self.dir, PREFIX) {
+            if day >= from / DAY_S
+                && day <= to / DAY_S
+                && let Ok(bytes) = std::fs::read(path)
+            {
+                parse(&bytes, day, f);
+            }
+        }
     }
 }
 
@@ -198,7 +200,7 @@ mod tests {
     }
 
     fn line(s: &mut Store, key: &str, end: u32) -> Vec<(f32, f32)> {
-        s.load_more(end);
+        s.load_more(true);
         let id = s.find_key(key).unwrap();
         let l = s.more_line(id, HOUR, end);
         l.values.into_iter().zip(l.peaks).collect()
@@ -238,6 +240,33 @@ mod tests {
         let (t, causes) = s.more_peak(id, NOW, NOW + 60).unwrap();
         assert_eq!((t, s.name(causes[0][0].0)), (NOW + 30, "program 30"));
         assert!(s.more_peak(id, NOW - 60, NOW).is_none());
+    }
+
+    #[test]
+    fn loading_in_the_background_loses_nothing() {
+        let d = Dir::new("background");
+        let clock = |_| vec![("clock".to_string(), 1.0)];
+        let mut s = d.open();
+        run(&mut s, NOW, 60, clock);
+        s.finish();
+        drop(s);
+        // This one knows other numbers first, and goes on measuring before it takes over the rest.
+        let mut s = d.open();
+        run(&mut s, NOW + 60, 30, |t| [vec![("fan".into(), 9.0)], clock(t)].concat());
+        let started = std::time::Instant::now();
+        while s.more_line(1, HOUR, NOW + 120).values[232].is_nan() {
+            assert!(started.elapsed().as_secs() < 20, "never loaded");
+            s.load_more(false);
+            std::thread::yield_now();
+        }
+        run(&mut s, NOW + 90, 40, clock);
+        let both = |s: &mut Store| ["clock", "fan"].map(|k| line(s, k, NOW + 120));
+        let l = both(&mut s);
+        assert!(l[0][232..240].iter().all(|v| *v == (1.0, 1.0)), "{:?}", &l[0][228..]);
+        assert_eq!(l[1].iter().filter(|v| v.0 == 9.0).count(), 2);
+        s.finish();
+        drop(s);
+        assert_eq!(format!("{:?}", both(&mut d.open())), format!("{l:?}"));
     }
 
     #[test]

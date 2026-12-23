@@ -320,6 +320,9 @@ mod tests {
         }
     }
     struct Nothing;
+    impl MoreLog for Nothing {
+        fn read(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
+    }
     impl HistoryLog for Nothing {
         fn load(&mut self, _: u32) -> Vec<Record> {
             Vec::new()
@@ -336,7 +339,9 @@ mod tests {
         fn append_more(&mut self, _: &[More], _: &[String], _: u32) -> io::Result<()> {
             Ok(())
         }
-        fn read_more(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
+        fn more(&self) -> Box<dyn MoreLog> {
+            Box::new(Nothing)
+        }
     }
     struct Saved(Rc<std::cell::Cell<u32>>);
     impl SettingsStore for Saved {

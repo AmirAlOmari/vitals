@@ -69,9 +69,14 @@ pub trait HistoryLog {
     /// Like [`HistoryLog::append`], for all other numbers. `keys` says what each of them is.
     fn append_more(&mut self, records: &[More], keys: &[String], keep_since: u32)
     -> io::Result<()>;
-    /// Hands over what [`HistoryLog::append_more`] saved between two times, oldest first. Some
-    /// records from the same days may come along.
-    fn read_more(&self, from: u32, to: u32, f: &mut dyn FnMut(MoreItem));
+    /// Reads what [`HistoryLog::append_more`] saved, on any thread and while more is added.
+    fn more(&self) -> Box<dyn MoreLog>;
+}
+
+pub trait MoreLog: Send {
+    /// Hands over what was saved between two times, oldest first. Some records from the same days
+    /// may come along.
+    fn read(&self, from: u32, to: u32, f: &mut dyn FnMut(MoreItem));
 }
 
 pub enum MoreItem<'a> {

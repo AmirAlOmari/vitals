@@ -20,6 +20,10 @@ use vitals_core::session::{Parts, Session};
 use vitals_core::settings::Settings;
 
 struct Fake;
+struct NoLog;
+impl MoreLog for NoLog {
+    fn read(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
+}
 impl HistoryLog for Fake {
     fn load(&mut self, _: u32) -> Vec<Record> {
         Vec::new()
@@ -36,7 +40,9 @@ impl HistoryLog for Fake {
     fn append_more(&mut self, _: &[More], _: &[String], _: u32) -> io::Result<()> {
         Ok(())
     }
-    fn read_more(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
+    fn more(&self) -> Box<dyn MoreLog> {
+        Box::new(NoLog)
+    }
 }
 impl SettingsStore for Fake {
     fn load(&self) -> Settings {

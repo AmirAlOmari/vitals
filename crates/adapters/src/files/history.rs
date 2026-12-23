@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use vitals_core::extras::More;
 use vitals_core::history::{DAY_S, Entry, GROUPS, METRICS, NamedCauses, Record, TOP};
-use vitals_core::ports::{HistoryLog, MoreItem};
+use vitals_core::ports::{HistoryLog, MoreLog};
 
 const RECORD: usize = 4 + METRICS * 8 + GROUPS * TOP * 6;
 
@@ -162,8 +162,8 @@ impl HistoryLog for HistoryFiles {
         if self.recorder.is_us() { self.more.append(records, keys, since) } else { Ok(()) }
     }
 
-    fn read_more(&self, from: u32, to: u32, f: &mut dyn FnMut(MoreItem)) {
-        self.more.read(from, to, f)
+    fn more(&self) -> Box<dyn MoreLog> {
+        Box::new(MoreFiles::new(self.dir.clone()))
     }
 }
 

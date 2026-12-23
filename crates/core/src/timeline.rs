@@ -215,6 +215,7 @@ impl Timeline {
     }
 
     fn push_more(&mut self, t: u32, s: &Snapshot, lm: &lm::State, usage: Option<&Proc>) {
+        self.store.load_more(false);
         let mut values: Vec<(usize, f32)> = Vec::with_capacity(self.present.len());
         let mut groups = Vec::new();
         metrics::each(s, lm, usage, |key, v, group| {
@@ -341,7 +342,7 @@ impl Timeline {
     fn refresh_view(&mut self) {
         let span = self.range.span();
         if span > 0 {
-            self.store.load_more(now() as u32);
+            self.store.load_more(true);
             self.learn_keys();
             // Whole slots, so the picture doesn't shimmer as time moves on.
             let slot = span / SLOTS as u32;

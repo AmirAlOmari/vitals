@@ -1,9 +1,10 @@
 //! A week of the numbers in [`crate::metrics`]. There are dozens, so they are kept differently from
 //! the main ones: every record goes to the log, and memory only holds what the charts draw.
 
-use crate::ports::{HistoryLog, MoreItem};
+use crate::ports::{HistoryLog, MoreItem, MoreLog};
 use crate::timeline::Line;
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, channel};
 
 /// Points per chart.
 pub const SLOTS: usize = 240;
@@ -71,6 +72,38 @@ impl Rolling {
     }
 }
 
+/// What the log had when Vitals started, by its own list of keys.
+struct Loaded {
+    keys: Vec<String>,
+    ranges: [Rolling; 3],
+    /// The time of the last record in it.
+    last: u32,
+}
+
+fn load(log: &dyn MoreLog, since: u32, spans: [u32; 3]) -> Loaded {
+    let empty = |span| Rolling { slot_s: span / SLOTS as u32, numbers: Vec::new() };
+    let mut all = Loaded { keys: Vec::new(), ranges: spans.map(empty), last: 0 };
+    let mut ids = Vec::new();
+    log.read(since, u32::MAX, &mut |item| match item {
+        MoreItem::Keys(keys) => {
+            let id = |k: &String| {
+                all.keys.iter().position(|x| x == k).unwrap_or_else(|| {
+                    all.keys.push(k.clone());
+                    all.keys.len() - 1
+                })
+            };
+            ids = keys.iter().map(id).collect();
+        }
+        MoreItem::Values(t, values) => {
+            all.last = t.max(all.last);
+            for range in &mut all.ranges {
+                ids.iter().zip(values).for_each(|(id, v)| range.add(*id, t, *v));
+            }
+        }
+    });
+    all
+}
+
 struct Bucket {
     t: u32,
     /// Count, sum and highest.
@@ -84,25 +117,27 @@ pub struct Extras {
     /// The last records, of which the newest `unsaved` are not in the log yet.
     recent: VecDeque<More>,
     unsaved: usize,
-    /// Seconds covered by each range.
-    spans: [u32; 3],
     /// PERF: a pure model would keep the records and work out each chart from them. A week of them
     /// takes 25 MB, most of which nobody ever looks at. Instead the slots of all three ranges are
-    /// kept up to date, which takes less than 1 MB. They are read from the log when a chart first
-    /// needs them, so a start in the tray costs nothing.
+    /// kept up to date, which takes less than 1 MB. A thread of its own fills them from the log at
+    /// the start, so that neither the start nor the first look at a range has to wait for it.
     ranges: Option<[Rolling; 3]>,
+    loading: Receiver<Loaded>,
 }
 
 impl Extras {
-    pub fn new(spans: [u32; 3]) -> Self {
+    /// Starts reading the log. `spans` are the seconds covered by each range.
+    pub fn new(log: Box<dyn MoreLog>, since: u32, spans: [u32; 3]) -> Self {
+        let (send, loading) = channel();
+        std::thread::spawn(move || send.send(load(&*log, since, spans)));
         Self {
             keys: Vec::new(),
             ids: HashMap::new(),
             open: None,
             recent: VecDeque::new(),
             unsaved: 0,
-            spans,
             ranges: None,
+            loading,
         }
     }
 
@@ -166,24 +201,21 @@ impl Extras {
         self.save(log, keep);
     }
 
-    /// Gets the charts ready, once.
-    pub fn load(&mut self, log: &dyn HistoryLog, since: u32) {
+    /// Takes over what was read from the log, if that is done or `wait` is set.
+    pub fn load(&mut self, wait: bool) {
         if self.ranges.is_some() {
             return;
         }
-        let empty = |span| Rolling { slot_s: span / SLOTS as u32, numbers: Vec::new() };
-        let mut ranges = self.spans.map(empty);
-        let mut ids = Vec::new();
-        let mut last = 0;
-        log.read_more(since, u32::MAX, &mut |item| match item {
-            MoreItem::Keys(keys) => ids = keys.iter().map(|k| self.id(k)).collect(),
-            MoreItem::Values(t, values) => {
-                last = t.max(last);
-                for range in &mut ranges {
-                    ids.iter().zip(values).for_each(|(id, v)| range.add(*id, t, *v));
-                }
-            }
+        let loaded = if wait { self.loading.recv().ok() } else { self.loading.try_recv().ok() };
+        let Some(Loaded { keys, ranges, last }) = loaded else { return };
+        let ids: Vec<usize> = keys.iter().map(|k| self.id(k)).collect();
+        let count = self.keys.len();
+        let mut ranges = ranges.map(|r| {
+            let mut numbers = vec![[EMPTY; SLOTS]; count];
+            ids.iter().zip(r.numbers).for_each(|(id, n)| numbers[*id] = n);
+            Rolling { numbers, ..r }
         });
+        // And what has been measured since.
         for r in self.recent.iter().filter(|r| r.t > last) {
             for range in &mut ranges {
                 r.values.iter().enumerate().for_each(|(id, v)| range.add(id, r.t, *v));
@@ -209,7 +241,7 @@ impl Extras {
             }
         };
         let mut place = None;
-        log.read_more(from, to, &mut |item| match item {
+        log.more().read(from, to, &mut |item| match item {
             MoreItem::Keys(keys) => place = keys.iter().position(|k| *k == self.keys[id]),
             MoreItem::Values(t, values) => {
                 if let Some(v) = place.and_then(|p| values.get(p)) {

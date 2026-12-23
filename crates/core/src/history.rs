@@ -84,7 +84,8 @@ impl Store {
             names.push(String::new());
         }
         let ids = names.iter().enumerate().map(|(i, n)| (n.clone(), i as u16)).collect();
-        let more = Extras::new(spans);
+        let since = now.saturating_sub(KEEP_DAYS * DAY_S);
+        let more = Extras::new(log.more(), since, spans);
         Self { log, records, names, ids, pending: Vec::new(), open: None, more }
     }
 
@@ -108,9 +109,10 @@ impl Store {
         self.more.push(now - now % STEP_S, values, &mut *self.log, keep);
     }
 
-    /// Has to happen once before [`Store::more_line`].
-    pub fn load_more(&mut self, now: u32) {
-        self.more.load(&*self.log, now.saturating_sub(KEEP_DAYS * DAY_S));
+    /// Takes over the saved numbers once they are read. [`Store::more_line`] needs them, so `wait`
+    /// before that. New keys may turn up.
+    pub fn load_more(&mut self, wait: bool) {
+        self.more.load(wait);
     }
 
     pub fn more_line(&self, id: usize, range: usize, end: u32) -> Line {
