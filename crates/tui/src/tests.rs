@@ -336,6 +336,20 @@ fn shows_every_number_over_time() {
     (0..3).for_each(|_| press(&mut app, KeyCode::Char('n')));
     assert!(screen(&mut app, 170, 45).contains("Memory 78%"));
 
+    // LM Studio's are within reach of the keyboard, and keep their place while no model works.
+    app.chart = Chart::Net;
+    press(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.chart, Chart::Lm);
+    screen(&mut app, 170, 45);
+    app.session.lm.live.tps = Some(42.0);
+    let s = app.session.snap.clone();
+    app.session.charts.push(&s, &app.session.lm, None);
+    app.session.lm.live.tps = None;
+    app.session.charts.push(&s, &app.session.lm, None);
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.session.charts.picked(Chart::Lm).unwrap().label, "Speed");
+    press(&mut app, KeyCode::Esc);
+
     app.session.charts.set_range(Range::Day);
     app.open(Tab::Temperatures);
     screen(&mut app, 170, 60);

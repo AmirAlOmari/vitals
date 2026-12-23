@@ -268,9 +268,9 @@ impl Timeline {
         self.picked.remove(&chart);
     }
 
-    /// Whether there is a reading of a number, so that it can be picked.
+    /// Whether there ever was a reading of a number, so that it can be picked.
     pub fn has(&self, key: &str) -> bool {
-        self.store.find_key(key).is_some_and(|id| self.present.contains(&id))
+        self.store.find_key(key).is_some()
     }
 
     /// The number shown instead of the usual lines.
@@ -290,7 +290,12 @@ impl Timeline {
             let m = &self.more[*id].0;
             m.chart == chart || m.chart == Chart::Temps && group.is_some() && m.group == group
         };
-        let all: Vec<usize> = self.present.iter().copied().filter(fits).collect();
+        // LM Studio's speeds only have a reading while a model works, but are always worth a look.
+        // Elsewhere, those without one belong to things like drives that are gone.
+        let all: Vec<usize> = match chart {
+            Chart::Lm => (0..self.more.len()).filter(fits).collect(),
+            _ => self.present.iter().copied().filter(fits).collect(),
+        };
         let at = self.picked.get(&chart).and_then(|p| all.iter().position(|id| id == p));
         let next = match (at, forward) {
             (None, true) => all.first(),
