@@ -45,7 +45,7 @@ On Windows, the LM Studio numbers and the 24 hours of history are sample data. T
 
 **Temperatures**, and the **settings** with a limit for each alert:
 
-<img src="docs/temperatures.png" width="55%" alt="List of temperatures with the highest so far and the limit"> <img src="docs/settings.png" width="35%" alt="Settings with a switch and limit for each alert">
+<img src="docs/temperatures.png" width="55%" alt="A temperature over the last 24 hours, above the list with the highest and the limit of each"> <img src="docs/settings.png" width="35%" alt="Settings with a switch and limit for each alert">
 
 **Compact strip**, which stays on top of other windows:
 
