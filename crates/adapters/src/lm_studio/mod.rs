@@ -15,7 +15,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 use vitals_core::lm::*;
 use vitals_core::ports::{ModelServer, RequestLog};
@@ -135,12 +135,12 @@ fn poll_session(port: u16, shared: &Shared) -> Res<()> {
     let mut system = Rpc::connect(port, "system")?;
     let mut tick = 0u32;
     loop {
-        if tick % 15 == 0 || shared.lock().unwrap().catalog_stale {
+        if tick.is_multiple_of(15) || shared.lock().unwrap().catalog_stale {
             let list = api::models(port);
             shared.lock().unwrap().set_catalog(list);
         }
         // Older versions of LM Studio only have this.
-        if tick % 60 == 0 && shared.lock().unwrap().catalog_error.is_some() {
+        if tick.is_multiple_of(60) && shared.lock().unwrap().catalog_error.is_some() {
             let list = system.call("listDownloadedModels", Value::Null)?;
             let list = list.as_array().map(Vec::as_slice).unwrap_or_default();
             let bytes = list.iter().filter_map(|m| m["sizeBytes"].as_u64()).sum();
@@ -194,16 +194,22 @@ fn stats_loop(shared: Shared, enabled: Arc<AtomicBool>, log: impl RequestLog + C
     let job = KillOnExit::new();
     let wanted =
         |s: &Shared| enabled.load(Ordering::Relaxed) && !s.lock().unwrap().models.is_empty();
+    let mut failures = 0;
     loop {
         if !wanted(&shared) {
-            std::thread::sleep(Duration::from_millis(500));
+            // Loading a model or turning the speeds on again is a fresh start.
+            failures = 0;
+            shared.lock().unwrap().stream_error = None;
+            std::thread::sleep(CHECK);
             continue;
         }
+        let started = Instant::now();
         let mut child = match spawn_cli() {
             Ok(c) => c,
             Err(e) => {
+                failures += 1;
                 shared.lock().unwrap().stream_error = Some(format!("lms CLI: {e}"));
-                std::thread::sleep(Duration::from_secs(30));
+                rest(pause(failures), || wanted(&shared));
                 continue;
             }
         };
@@ -223,14 +229,15 @@ fn stats_loop(shared: Shared, enabled: Arc<AtomicBool>, log: impl RequestLog + C
                 }
             }
         });
-        {
-            let mut s = shared.lock().unwrap();
-            s.streaming = true;
-            s.stream_error = None;
-        }
+        shared.lock().unwrap().streaming = true;
         // Stop the CLI once no model is loaded or the user turns stats off: it is not small.
         while wanted(&shared) && matches!(child.try_wait(), Ok(None)) {
-            std::thread::sleep(Duration::from_millis(500));
+            // Only now it is clear that it works.
+            if started.elapsed() > WORKS && failures > 0 {
+                failures = 0;
+                shared.lock().unwrap().stream_error = None;
+            }
+            std::thread::sleep(CHECK);
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -239,7 +246,33 @@ fn stats_loop(shared: Shared, enabled: Arc<AtomicBool>, log: impl RequestLog + C
         s.streaming = false;
         s.live = Live::default();
         drop(s);
-        std::thread::sleep(Duration::from_secs(2));
+        if wanted(&shared) {
+            failures += 1;
+            // Once can happen, such as when LM Studio updates itself.
+            if failures > 1 {
+                let text = "LM Studio's log tool (lms) keeps ending. Trying again now and then.";
+                shared.lock().unwrap().stream_error = Some(text.into());
+            }
+        }
+        rest(pause(failures), || wanted(&shared));
+    }
+}
+
+/// Between two looks at whether the log tool runs and is needed.
+const CHECK: Duration = Duration::from_millis(500);
+/// How long it has to run to count as working.
+const WORKS: Duration = Duration::from_secs(20);
+
+/// Before the next start. A tool that never works must not be started all the time.
+fn pause(failures: u32) -> Duration {
+    Duration::from_secs((1 << failures.clamp(1, 8)).min(240))
+}
+
+/// Waits, but not longer than it is `wanted`.
+fn rest(time: Duration, wanted: impl Fn() -> bool) {
+    let started = Instant::now();
+    while started.elapsed() < time && wanted() {
+        std::thread::sleep(CHECK);
     }
 }
 
