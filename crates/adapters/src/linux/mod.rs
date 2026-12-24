@@ -2,6 +2,7 @@
 
 mod amd;
 mod autostart;
+pub mod card_power;
 mod hwmon;
 mod instance;
 pub mod process;
@@ -43,8 +44,8 @@ pub fn monitor() -> Monitor {
     let mut gpus: Vec<Box<dyn GpuProbe>> = Vec::new();
     let mut usage: Option<Box<dyn GpuUseProbe>> = None;
     if let Some(card) = Nvidia::new() {
+        usage = Some(Box::new(NvidiaUse::new(&card)));
         gpus.push(Box::new(card));
-        usage = NvidiaUse::new().map(|u| Box::new(u) as _);
     }
     let cards = amd::Amd::all(Path::new("/sys"));
     // Its temperature comes with its other readings.

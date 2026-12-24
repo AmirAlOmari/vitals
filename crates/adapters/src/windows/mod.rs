@@ -1,6 +1,7 @@
 //! Windows.
 
 mod autostart;
+pub mod card_power;
 mod cpu_temp;
 mod drive_temps;
 mod pdh;

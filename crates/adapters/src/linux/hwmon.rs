@@ -12,6 +12,8 @@ use vitals_core::ports::TemperatureProbe;
 const SEARCH_EVERY: u64 = 60;
 /// Readings between two questions to a drive.
 const DRIVES_EVERY: u64 = 10;
+/// How many readings the last answer of an unused hard disk is repeated for.
+const DISK_KEPT_FOR: u64 = 600;
 
 pub struct Hwmon {
     root: PathBuf,
@@ -25,7 +27,40 @@ struct Sensor {
     input: PathBuf,
     /// Says whether an AMD card is asleep, which asking for its temperature would end.
     sleep: Option<PathBuf>,
+    /// Only for disks that spin.
+    disk: Option<Disk>,
     temp: Temp,
+}
+
+/// Some hard disks take a question about their temperature for work, and then never stop spinning.
+/// So a disk is only asked after it was read or written, which the kernel counts without asking it.
+struct Disk {
+    /// The kernel's counters, like `/sys/class/hwmon/hwmon1/device/block/sda/stat`.
+    counters: PathBuf,
+    /// What they said at the last question.
+    used: Option<String>,
+    /// Readings since then.
+    quiet: u64,
+}
+
+impl Disk {
+    fn new(chip: &Path) -> Option<Self> {
+        let disk = fs::read_dir(chip.join("device/block")).ok()?.flatten().next()?.path();
+        let spins = text(&disk.join("queue/rotational")).as_deref() == Some("1");
+        spins.then(|| Self { counters: disk.join("stat"), used: None, quiet: 0 })
+    }
+
+    /// Whether it was read or written since this last said so.
+    fn was_used(&mut self) -> bool {
+        // The third and the seventh number are sectors read and written. Some of the others also
+        // count questions like ours.
+        let all = text(&self.counters).unwrap_or_default();
+        let mut sectors = all.split_ascii_whitespace().skip(2).step_by(4);
+        let now = [sectors.next(), sectors.next()].map(Option::unwrap_or_default).join(" ");
+        let used = self.used.as_ref() != Some(&now);
+        self.used = Some(now);
+        used
+    }
 }
 
 impl Hwmon {
@@ -36,7 +71,7 @@ impl Hwmon {
     }
 
     fn search(&mut self) {
-        self.sensors.clear();
+        let mut before = std::mem::take(&mut self.sensors);
         let mut chips: Vec<PathBuf> =
             fs::read_dir(&self.root).into_iter().flatten().flatten().map(|e| e.path()).collect();
         chips.sort();
@@ -73,10 +108,20 @@ impl Hwmon {
                     let v = degrees(&chip.join(format!("temp{n}_{kind}")))?;
                     (40.0..130.0).contains(&v).then_some(v)
                 });
+                let input = chip.join(format!("temp{n}_input"));
+                let temp = Temp { name, part, celsius: 0.0, limit };
+                // The same disk as before keeps its last answer.
+                if let Some(i) = before.iter().position(|s| s.disk.is_some() && s.input == input)
+                    && before[i].temp.name == temp.name
+                {
+                    self.sensors.push(before.swap_remove(i));
+                    continue;
+                }
                 self.sensors.push(Sensor {
-                    input: chip.join(format!("temp{n}_input")),
+                    input,
                     sleep: (driver == "amdgpu").then(|| chip.join("device/power/runtime_status")),
-                    temp: Temp { name, part, celsius: 0.0, limit },
+                    disk: Disk::new(&chip).filter(|_| part == Part::Drive),
+                    temp,
                 });
             }
         }
@@ -91,19 +136,27 @@ impl Hwmon {
 
 impl TemperatureProbe for Hwmon {
     fn read(&mut self, out: &mut Vec<Temp>) {
-        let searched = self.round % SEARCH_EVERY == 0;
+        let searched = self.round.is_multiple_of(SEARCH_EVERY);
         if searched {
             self.search();
         }
         // PERF: a pure version would treat all sensors alike. But a drive is interrupted for each
         // question and changes temperature slowly, so it is asked less often and its last answer
         // repeated. The others are only a register away.
-        let ask_drives = searched || self.round % DRIVES_EVERY == 0;
+        let ask_drives = searched || self.round.is_multiple_of(DRIVES_EVERY);
         for s in &mut self.sensors {
             if s.sleep.as_ref().and_then(|p| text(p)).as_deref() == Some("suspended") {
                 continue;
             }
-            if s.temp.part != Part::Drive || ask_drives {
+            let mut ask = s.temp.part != Part::Drive || ask_drives;
+            if let Some(d) = &mut s.disk {
+                ask = ask && d.was_used();
+                d.quiet = if ask { 0 } else { d.quiet + 1 };
+                if d.quiet > DISK_KEPT_FOR {
+                    continue;
+                }
+            }
+            if ask {
                 s.temp.celsius = degrees(&s.input).unwrap_or(0.0);
             }
             // Inputs without a sensor report 0, or values far beyond what the chip survives.
@@ -268,5 +321,33 @@ mod tests {
         out.clear();
         probe.read(&mut out);
         assert!(out.iter().all(|t| t.part != Part::Gpu && t.part != Part::GpuSpot));
+    }
+
+    #[test]
+    fn an_unused_disk_is_left_alone() {
+        let t = Tree(std::env::temp_dir().join(format!("vitals-disk-{}", std::process::id())));
+        t.put("hwmon0/name", "drivetemp");
+        t.put("hwmon0/temp1_input", "36000");
+        t.put("hwmon0/device/model", "Big Disk");
+        t.put("hwmon0/device/block/sda/queue/rotational", "1\n");
+        let stat = "hwmon0/device/block/sda/stat";
+        t.put(stat, "   10  0  800  5  20  0  1600  9  0  14  14\n");
+        let mut probe = Hwmon::new(&t.0, None);
+        let mut after = |readings: u64| {
+            let mut out = Vec::new();
+            for _ in 0..readings {
+                out.clear();
+                probe.read(&mut out);
+            }
+            out.first().map(|t| t.celsius)
+        };
+        assert_eq!(after(1), Some(36.0));
+        // Only the number of requests changes, by questions such as ours.
+        t.put("hwmon0/temp1_input", "20000");
+        t.put(stat, "   99  0  800  7  20  0  1600  9  0  14  14\n");
+        assert_eq!(after(DISK_KEPT_FOR), Some(36.0), "not asked, also after new searches");
+        assert_eq!(after(1), None, "too old");
+        t.put(stat, "   99  0  800  7  21  0  1608  9  0  14  14\n");
+        assert_eq!(after(DRIVES_EVERY), Some(20.0));
     }
 }
