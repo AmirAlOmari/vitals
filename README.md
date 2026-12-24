@@ -100,8 +100,8 @@ everything.
 - **Icons and smooth charts** need a [Nerd Font](https://www.nerdfonts.com). They are on by default on Linux and off on
   Windows. If you see boxes instead of icons, turn them off in the settings (`S`).
 - **Alerts** appear at the bottom, together with the terminal's bell.
-- **Both versions can run at once** and share their history. The one that started first records it and saves
-  settings. When it ends, the other takes over recording.
+- **Both versions can run at once** and share their history and settings. The one that started first records.
+  When it ends, the other takes over. A setting changed in one reaches the other when that starts again.
 
 ## Alerts
 
@@ -151,7 +151,7 @@ Vitals connects to LM Studio's local server on port 1234. Set `VITALS_LMS_PORT` 
 
 - **Token speeds, context use and requests** come from `lms log stream --source runtime`, which Vitals
   runs in the background while a model is loaded. That helper uses about 210 MB of RAM. Click
-  **Token stats** to turn it off.
+  **Token stats** to turn it off. If it keeps ending, Vitals says so and tries again less and less often.
 - With that source, the `lms` tool leaves out prompt and reply text, so Vitals never receives it.
 - Requests are only recorded while Vitals runs. **First token** is the time spent reading the prompt.
   **Prompt tok** counts only tokens that were not already cached, while the speed chart uses the whole
@@ -165,10 +165,10 @@ to start afresh. Set `VITALS_DATA_DIR` to use another one.
 
 | File | Contents |
 |---|---|
-| `settings.json` | Your settings |
+| `settings.json` | Your settings. A damaged file is kept as `settings.damaged.json` |
 | `history\` | Every number shown, with the names of the busiest programs: every ten seconds for a week, in 30 to 40 MB, and every five minutes for a year, in up to 60 MB |
 | `requests.jsonl` | Model names, token counts and speeds of the last few thousand requests. Never any text |
-| `recording.lock` | Empty. Marks which running copy records |
+| `recording.lock`, `settings.lock` | Empty. Mark which running copy records or saves settings |
 
 **Start with Windows** adds a `Vitals` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 **Start at login** on Linux adds `~/.config/autostart/vitals.desktop`.
@@ -179,11 +179,13 @@ to start afresh. Set `VITALS_DATA_DIR` to use another one.
 - Processes with the same name are added together. Memory is what only they use, without shared parts.
 - Network counts physical adapters only, since VPN and virtual traffic passes through them as well. The
   system doesn't say which program used the network.
+- **NVIDIA cards in laptops** can switch themselves off. Once one has been idle for ten seconds, Vitals only
+  looks at it every 20 seconds, and not at all while it is off.
 
 On Windows:
 
 - GPU and VRAM totals need an NVIDIA card.
-- The WSL breakdown runs a small command in each running distribution while it is open, which keeps WSL
+- The WSL breakdown runs a small command in each running distribution while you look at it, which keeps WSL
   awake.
 
 ## Linux
@@ -195,6 +197,8 @@ Made for CachyOS with KDE Plasma on Wayland. Other distributions and desktops sh
 - **AMD APUs** use the computer's RAM for graphics. The GPU memory card counts the part set aside at boot
   and the RAM they borrow as one, because models run equally fast in both. The spill alert doesn't apply.
 - GPU use per program on AMD covers your own programs. The system hides those of other users.
+- **Hard disks** are only asked for their temperature after they were used, so that they can stop spinning.
+  After about ten minutes without use, it is no longer shown.
 - The compact strip sits in the bottom right corner. On GNOME, which has no support for such panels, it is
   an ordinary small window.
 - Wayland doesn't let programs keep their own window on top. Your desktop may offer it in the title bar's
