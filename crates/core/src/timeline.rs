@@ -750,7 +750,10 @@ mod tests {
             let mut t = timeline(range);
             assert_eq!(span(&t) as f32, days * DAY_S as f32);
             assert!(known(&t) >= SLOTS - 1, "{range:?}: {}", known(&t));
-            assert!((t.highest(CPU) - days.floor()).abs() <= 1.0);
+            // Whole slots are shown, so the first may begin up to one later. Then whole days are counted.
+            let missing = days - t.highest(CPU);
+            let slot = t.window.slot_s as f32 / DAY_S as f32;
+            assert!((0.0..=slot + 1.0).contains(&missing), "{range:?}: {missing} days");
             assert_eq!(t.highest_of("temp/CPU"), Some(60.0));
             assert!(t.explain(Chart::Cpu, 100).unwrap().peak);
         }
