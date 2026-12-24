@@ -12,7 +12,8 @@ There is no installer: unpack it, then run `vitals` for the window or `vitals-tu
 [terminal version](#in-the-terminal). It doesn't need admin rights. The
 [CPU temperature on Windows](#temperatures) is optional and does.
 
-Every change to `main` becomes a [release](https://github.com/AmirAlOmari/vitals/releases). The programs aren't
+Every change to `main` becomes a [release](https://github.com/AmirAlOmari/vitals/releases), and the
+[changelog](CHANGELOG.md) says what's new. The programs aren't
 signed, so Windows may warn you the first time you start one.
 
 ## What it does
@@ -26,7 +27,10 @@ signed, so Windows may warn you the first time you start one.
 - **What caused this spike?** Click any point on a chart to see which programs were busiest then.
 - **Temperatures** of everything that has a sensor, with a chart, the highest and the maker's limit. Switch
   the process list to **Temperatures** to see them.
-- **Alerts** as system notifications, each with its own switch and limit.
+- **Alerts** as system notifications, each with its own switch and limit. Past ones are kept in a list and marked on
+  the charts. Click one to see that moment.
+- **Programs** by CPU, memory, GPU, VRAM, or what they read and write (I/O). Press `F` to find one by name.
+- **Export** of the history [as CSV](#export).
 - **LM Studio**: speed, context use, a comparison of your models, reply speed by prompt length, and
   buttons to load and unload models.
 - **Compact strip**: the main numbers in a small window that stays on top.
@@ -66,8 +70,10 @@ reply speed by prompt length:
 | `T` | Keep the window on top (Windows) |
 | `K` | Swap to the compact strip |
 | `S` | Settings |
-| `C` `M` `G` `V` | Sort processes by CPU, memory, GPU or VRAM |
-| `Esc` | Close the settings, go back to live processes, then to the present |
+| `C` `M` `G` `V` `I` | Sort processes by CPU, memory, GPU, VRAM or I/O |
+| `F` or `/` | Find a program by name. `Enter` keeps what was found, `Esc` shows all again |
+| `A` | Past alerts |
+| `Esc` | Close the settings, go back to live processes, show all of them, then return to the present |
 
 Hover a chart to read its values, and click a number to see it over time. The layout goes from four columns to two to one as the window narrows.
 `vitals --dump` prints one reading as text (on Windows, add `| more`), and `--tray` starts without a window.
@@ -88,9 +94,9 @@ The letters, numbers and signs above do the same here, except `T` and `K`. These
 | `←` `→` | Choose a moment, to see its busiest programs or to zoom in on with `+`. `Shift` moves faster |
 | `E` | Go to the next chart, at the same moment. Its title is highlighted |
 | `N` `B` | Show the next or last number in that chart, like the temperature or the clock |
-| `Tab` | Next list: processes, temperatures, requests, models, speed by length |
+| `Tab` | Next list: processes, temperatures, alerts, requests, models, speed by length |
 | `↑` `↓` | Select in the list |
-| `Enter` | Load or unload the selected model, or open WSL in the process list |
+| `Enter` | Load or unload the selected model, show the time of an alert, or open WSL in the process list |
 | `?` | Show all keys |
 | `Q` | Quit |
 
@@ -102,6 +108,18 @@ everything.
 - **Alerts** appear at the bottom, together with the terminal's bell.
 - **Both versions can run at once** and share their history and settings. The one that started first records.
   When it ends, the other takes over. A setting changed in one reaches the other when that starts again.
+
+### Export
+
+`vitals-tui` prints the history as CSV, for a spreadsheet or your own scripts:
+
+```
+vitals-tui --export 24h > vitals.csv
+```
+
+It takes `1h`, `24h` and `7d`, with a line every ten seconds, or `30d` and `1y`, with a line every five minutes. Each
+number has a column for the average and one for the peak, with the unit in its name. The last columns name the busiest
+programs. Times are in UTC.
 
 ## Alerts
 
@@ -121,6 +139,9 @@ same alert stays quiet for 30 minutes.
 
 A drive smaller than the space limit alerts at 10% free instead. Temperature limits are only listed for parts
 that report one. Many processors reach 95 or 100 °C under load by design, hence the high limit.
+
+The latest 300 alerts are listed under **Alerts**, next to the processes. A small triangle at the top of a chart marks
+when one of them happened.
 
 ## Temperatures
 
@@ -160,15 +181,20 @@ Vitals connects to LM Studio's local server on port 1234. Set `VITALS_LMS_PORT` 
 
 ## What is stored
 
-Everything stays on this computer, in `%LOCALAPPDATA%\Vitals` or `~/.local/share/vitals`. Delete the folder
+Your readings stay on this computer, in `%LOCALAPPDATA%\Vitals` or `~/.local/share/vitals`. Delete the folder
 to start afresh. Set `VITALS_DATA_DIR` to use another one.
 
 | File | Contents |
 |---|---|
 | `settings.json` | Your settings. A damaged file is kept as `settings.damaged.json` |
 | `history\` | Every number shown, with the names of the busiest programs: every ten seconds for a week, in 30 to 40 MB, and every five minutes for a year, in up to 60 MB |
+| `alerts.jsonl` | The latest alerts, with their time and text |
 | `requests.jsonl` | Model names, token counts and speeds of the last few thousand requests. Never any text |
 | `recording.lock`, `settings.lock` | Empty. Mark which running copy records or saves settings |
+
+**Look for new versions** is off at first. Once you turn it on in the settings, Vitals asks GitHub for the number of the
+latest release, at the start and once a day. It uses `curl` for that, and only sends its own name, without your version or
+readings. It never downloads or installs anything by itself.
 
 **Start with Windows** adds a `Vitals` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 **Start at login** on Linux adds `~/.config/autostart/vitals.desktop`.
@@ -176,6 +202,8 @@ to start afresh. Set `VITALS_DATA_DIR` to use another one.
 ## Good to know
 
 - Only one graphics card is shown.
+- **I/O** is everything a program reads and writes. On Windows that includes more than drives, like the network. On Linux
+  it covers only drives, and only your own programs.
 - Processes with the same name are added together. Memory is what only they use, without shared parts.
 - Network counts physical adapters only, since VPN and virtual traffic passes through them as well. The
   system doesn't say which program used the network.
