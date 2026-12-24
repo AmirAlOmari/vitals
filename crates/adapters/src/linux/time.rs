@@ -47,4 +47,8 @@ impl LocalTime for LinuxTime {
     fn weekday(&self, unix: f64) -> String {
         write(unix, "%a %-d")
     }
+
+    fn date(&self, unix: f64) -> String {
+        write(unix, "%-d %b")
+    }
 }

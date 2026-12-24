@@ -295,6 +295,7 @@ impl App {
             slots: t.slots(),
             max: scale.max,
             mark,
+            selected: self.drag.filter(|d| d.0 == chart && d.1 != d.2).map(|d| (d.1, d.2)),
             solid: rich().then_some(shade),
         };
         f.render_widget(widget, plot);

@@ -9,8 +9,7 @@ use ratatui::crossterm::event::*;
 use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use vitals_core::extras::More;
-use vitals_core::history::{Entry, NamedCauses, Record};
+use vitals_core::history::{Grain, NamedCauses, Row};
 use vitals_core::lm::{self, Link, Phase};
 use vitals_core::model::*;
 use vitals_core::ports::*;
@@ -20,28 +19,28 @@ use vitals_core::session::{Parts, Session};
 use vitals_core::settings::Settings;
 
 struct Fake;
-struct NoLog;
-impl MoreLog for NoLog {
-    fn read(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
+impl HistoryReader for Fake {
+    fn read(&self, _: Grain, _: u32, _: u32, _: &mut dyn FnMut(Item)) {}
 }
 impl HistoryLog for Fake {
-    fn load(&mut self, _: u32) -> Vec<Record> {
-        Vec::new()
-    }
     fn names(&self) -> Vec<String> {
         Vec::new()
     }
-    fn append(&mut self, _: &[Entry], _: &[String], _: u32) -> io::Result<()> {
+    fn append(
+        &mut self,
+        _: Grain,
+        _: &[Row],
+        _: &[String],
+        _: &[String],
+        _: u32,
+    ) -> io::Result<()> {
         Ok(())
     }
-    fn causes(&self, _: u32) -> Option<NamedCauses> {
+    fn causes(&self, _: Grain, _: u32) -> Option<NamedCauses> {
         None
     }
-    fn append_more(&mut self, _: &[More], _: &[String], _: u32) -> io::Result<()> {
-        Ok(())
-    }
-    fn more(&self) -> Box<dyn MoreLog> {
-        Box::new(NoLog)
+    fn reader(&self) -> Box<dyn HistoryReader> {
+        Box::new(Fake)
     }
 }
 impl SettingsStore for Fake {
@@ -58,6 +57,9 @@ impl LocalTime for Fake {
     }
     fn weekday(&self, _: f64) -> String {
         "Wed 30".into()
+    }
+    fn date(&self, _: f64) -> String {
+        "30 Sep".into()
     }
 }
 impl Autostart for Fake {
@@ -271,6 +273,7 @@ fn everything_fits_a_usual_terminal() {
         "Network",
         "Live",
         "7d",
+        "1y",
         "LM Studio ● Generating",
         "The large",
         "Processes",
@@ -370,6 +373,60 @@ fn shows_every_number_over_time() {
     click(&mut app, at.right() - 1, at.y);
     let all = screen(&mut app, 170, 60);
     assert!(all.contains("81 °C  ·  now"), "{all}");
+}
+
+#[test]
+fn zooms_with_keys_and_mouse() {
+    use vitals_core::timeline::{Chart, Range};
+    let (mut app, _) = app();
+    let mouse = |app: &mut App, kind, column, row| {
+        app.on_event(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }))
+    };
+    let of = |app: &App, t: Target| app.targets.iter().find(|x| x.1 == t).unwrap().0;
+    let left = MouseButton::Left;
+    let drag = |app: &mut App| {
+        screen(app, 80, 24);
+        let cpu = of(app, Target::Chart(Chart::Cpu));
+        mouse(app, MouseEventKind::Down(left), cpu.x + 4, cpu.y);
+        // Left of the chart counts as its edge.
+        let moved = mouse(app, MouseEventKind::Drag(left), 0, cpu.y);
+        screen(app, 80, 24);
+        mouse(app, MouseEventKind::Up(left), 0, cpu.y);
+        moved
+    };
+    assert!(!drag(&mut app) && !app.session.charts.zoomed(), "not in the live chart");
+
+    for (key, range) in [('o', Range::Month), ('y', Range::Year), ('d', Range::Day)] {
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.session.charts.range, range);
+    }
+    assert!(drag(&mut app) && app.session.charts.zoomed() && app.detail.is_none());
+    let all = screen(&mut app, 80, 24);
+    assert!(all.contains("‹  Wed 30, 11:59 PM – 11:59 PM  ›  −  ×"), "{all}");
+    let shown = |app: &App| {
+        let t = &app.session.charts;
+        t.time_at(0, 1000) - t.time_at(t.slots() - 1, 1000)
+    };
+    let before = shown(&app);
+    press(&mut app, KeyCode::Char('+'));
+    assert!((shown(&app) / before - 0.5).abs() < 0.05);
+    for target in [Target::Move(false), Target::Move(true), Target::ZoomOut] {
+        let at = of(&app, target);
+        click(&mut app, at.x + 1, at.y);
+        assert!(app.session.charts.zoomed());
+        screen(&mut app, 80, 24);
+    }
+    for h in [1, 5, 24, 60] {
+        for w in [1, 30, 50, 80, 170] {
+            screen(&mut app, w, h);
+        }
+    }
+    app.open(Tab::Temperatures);
+    assert!(screen(&mut app, 170, 60).contains("Highest in the time shown"));
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.session.charts.zoomed() && app.session.charts.range == Range::Day);
+    press(&mut app, KeyCode::Char(','));
+    assert!(app.session.charts.zoomed());
 }
 
 #[test]

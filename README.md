@@ -17,10 +17,12 @@ signed, so Windows may warn you the first time you start one.
 
 ## What it does
 
-- **Live charts and a week of history.** Switch between Live, 1h, 24h and 7d at the top. On the longer
+- **Live charts and a year of history.** Switch between Live, 1h, 24h, 7d, 30d and 1y at the top. On the longer
   ranges the line is the average and the shaded area reaches up to the peaks.
+- **Any time in between.** Drag across a chart to zoom in, down to five minutes. All charts follow. The arrows at the
+  top move back and forward, and `×` returns to the present.
 - **Every number over time.** Click a number, like a temperature, a processor core, the clock, free drive space or
-  LM Studio's reply speed, to see it in the card's chart, live or over the last week. Click it again to go back.
+  LM Studio's reply speed, to see it in the card's chart, live or up to a year back. Click it again to go back.
 - **What caused this spike?** Click any point on a chart to see which programs were busiest then.
 - **Temperatures** of everything that has a sensor, with a chart, the highest and the maker's limit. Switch
   the process list to **Temperatures** to see them.
@@ -33,11 +35,12 @@ signed, so Windows may warn you the first time you start one.
 
 ## Screenshots
 
-On Windows, the LM Studio numbers and the 24 hours of history are sample data. The rest are real readings.
+On Windows, the LM Studio numbers and the history are sample data. The rest are real readings.
 
-**The last 24 hours**, with the programs that caused a peak and reply speed by prompt length:
+**Zoomed in on three weeks**, with the CPU's temperature, the free space of a drive, the programs that caused a peak, and
+reply speed by prompt length:
 
-![Charts of the last 24 hours, with the busiest programs at a chosen moment](docs/history.png)
+![Charts of three weeks, with the busiest programs at a chosen moment](docs/history.png)
 
 **Linux**, on KDE Plasma with an AMD APU:
 
@@ -55,14 +58,16 @@ On Windows, the LM Studio numbers and the 24 hours of history are sample data. T
 
 | Key | Action |
 |---|---|
-| `L` `H` `D` `W` | Show live readings, the last hour, day or week |
+| `L` `H` `D` `W` `O` `Y` | Show live readings, the last hour, day, week, 30 days or year |
+| `+` `-` | Zoom in on the point under the mouse, or out |
+| `,` `.` or `←` `→` | Go back or forward by half of the time shown |
 | `1` `2` `3` | Update every 0.5, 1 or 2 seconds |
 | `Space` | Pause or resume |
 | `T` | Keep the window on top (Windows) |
 | `K` | Swap to the compact strip |
 | `S` | Settings |
 | `C` `M` `G` `V` | Sort processes by CPU, memory, GPU or VRAM |
-| `Esc` | Close the settings, or go back to live processes |
+| `Esc` | Close the settings, go back to live processes, then to the present |
 
 Hover a chart to read its values, and click a number to see it over time. The layout goes from four columns to two to one as the window narrows.
 `vitals --dump` prints one reading as text (on Windows, add `| more`), and `--tray` starts without a window.
@@ -74,13 +79,13 @@ Hover a chart to read its values, and click a number to see it over time. The la
 needs no desktop, so it also works over SSH. In the picture, the history and LM Studio
 numbers are sample data.
 
-![The terminal version with the last 24 hours and the busiest programs at a chosen moment](docs/terminal.png)
+![The terminal version zoomed in on two weeks, with the busiest programs at a chosen moment](docs/terminal.png)
 
-The letters and numbers above do the same here, except `T` and `K`. These are new or different:
+The letters, numbers and signs above do the same here, except `T` and `K`. These are new or different:
 
 | Key | Action |
 |---|---|
-| `←` `→` | Look back in time, with the busiest programs of that moment. `Shift` moves faster |
+| `←` `→` | Choose a moment, to see its busiest programs or to zoom in on with `+`. `Shift` moves faster |
 | `E` | Go to the next chart, at the same moment. Its title is highlighted |
 | `N` `B` | Show the next or last number in that chart, like the temperature or the clock |
 | `Tab` | Next list: processes, temperatures, requests, models, speed by length |
@@ -89,7 +94,7 @@ The letters and numbers above do the same here, except `T` and `K`. These are ne
 | `?` | Show all keys |
 | `Q` | Quit |
 
-You can also click charts, lists, and the title of a card for its next number. The layout adapts to the size, and 80 by 24 characters are enough for
+You can also click charts, lists, and the title of a card for its next number, and drag across a chart to zoom in. The layout adapts to the size, and 80 by 24 characters are enough for
 everything.
 
 - **Icons and smooth charts** need a [Nerd Font](https://www.nerdfonts.com). They are on by default on Linux and off on
@@ -161,7 +166,7 @@ to start afresh. Set `VITALS_DATA_DIR` to use another one.
 | File | Contents |
 |---|---|
 | `settings.json` | Your settings |
-| `history\` | A week of every number shown, 30 to 40 MB, with the names of the busiest programs |
+| `history\` | Every number shown, with the names of the busiest programs: every ten seconds for a week, in 30 to 40 MB, and every five minutes for a year, in up to 60 MB |
 | `requests.jsonl` | Model names, token counts and speeds of the last few thousand requests. Never any text |
 | `recording.lock` | Empty. Marks which running copy records |
 

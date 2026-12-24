@@ -19,6 +19,8 @@ pub struct Plot {
     pub max: f32,
     /// A marked moment, in slots from the right edge.
     pub mark: Option<usize>,
+    /// The time the mouse is being dragged across, in the same way.
+    pub selected: Option<(usize, usize)>,
     /// Fills with blocks of this colour, which depends on the height from 0 to 1.
     pub solid: Option<fn(f32) -> Color>,
 }
@@ -144,7 +146,9 @@ impl Widget for Plot {
                 before = top;
             }
         }
-        let mark = self.mark.map(|back| w - 1 - column_of(back, w, self.slots));
+        let column = |back| w - 1 - column_of(back, w, self.slots);
+        let mark = self.mark.map(column);
+        let selected = self.selected.map(|(a, b)| column(a.max(b))..=column(a.min(b)));
         for (i, (bits, color)) in cells.into_iter().enumerate() {
             let (x, y) = (i % w, i / w);
             let cell = &mut buf[(area.x + x as u16, area.y + y as u16)];
@@ -155,7 +159,8 @@ impl Widget for Plot {
                 }
                 cell.set_char(char::from_u32(0x2800 + bits as u32).unwrap_or(' ')).set_fg(color);
             }
-            if mark == Some(x) && cell.bg == Color::Reset {
+            let chosen = mark == Some(x) || selected.as_ref().is_some_and(|s| s.contains(&x));
+            if chosen && cell.bg == Color::Reset {
                 cell.set_bg(faint());
             }
         }
@@ -207,7 +212,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let line = Line { values: values.into(), peaks: peaks.into() };
         let lines = vec![(line, Color::Blue, Color::Red)];
-        Plot { lines, slots, max: 100.0, mark: None, solid }.render(area, &mut buf);
+        Plot { lines, slots, max: 100.0, mark: None, selected: None, solid }.render(area, &mut buf);
         (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect()
     }
 

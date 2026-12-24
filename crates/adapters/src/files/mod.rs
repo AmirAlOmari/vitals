@@ -5,3 +5,5 @@ mod more;
 pub mod recorder;
 pub mod requests;
 pub mod settings;
+#[cfg(test)]
+mod testing;

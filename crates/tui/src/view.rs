@@ -64,18 +64,36 @@ impl App {
         };
         let name = Span::styled(format!(" {}Vitals", icon(icon::HEART_PULSE)), bold());
         f.render_widget(Line::from(vec![name, "  ".into(), state]), area);
+        let charts = &self.session.charts;
+        // From right to left.
+        let switches: Vec<(String, bool, Target)> = match charts.zoom_label(&*self.session.time) {
+            Some(label) => vec![
+                (" × ".into(), false, Target::Latest),
+                (" − ".into(), false, Target::ZoomOut),
+                (" › ".into(), false, Target::Move(true)),
+                (format!(" {label} "), true, Target::Latest),
+                (" ‹ ".into(), false, Target::Move(false)),
+            ],
+            None => {
+                let ranges = Range::ALL.into_iter().rev();
+                let switch = |(range, label)| {
+                    (format!(" {label} "), charts.range == range, Target::Range(range))
+                };
+                ranges.map(switch).collect()
+            }
+        };
         let mut right = area.right();
-        for (range, label) in Range::ALL.into_iter().rev() {
-            let width = label.len() as u16 + 2;
+        for (label, on, target) in switches {
+            let label = Span::styled(label, if on { chosen() } else { dim() });
+            let width = label.width() as u16;
             // Rather no switch than one on top of the name.
             if right < area.x + 28 + width {
                 break;
             }
             right -= width;
             let at = Rect::new(right, area.y, width, 1);
-            let style = if self.session.charts.range == range { chosen() } else { dim() };
-            f.render_widget(Span::styled(format!(" {label} "), style), at);
-            self.targets.push((at, Target::Range(range)));
+            f.render_widget(label, at);
+            self.targets.push((at, target));
         }
     }
 

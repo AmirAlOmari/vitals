@@ -137,7 +137,7 @@ pub fn meter(fraction: f32, color: u32) -> Div {
         .child(div().h_full().rounded(px(3.)).bg(rgb(color)).w(relative(fraction.clamp(0.0, 1.0))))
 }
 
-pub fn button(label: &'static str, on: bool) -> Div {
+pub fn button(label: impl Into<SharedString>, on: bool) -> Div {
     div()
         .px(px(9.))
         .py(px(3.))
@@ -147,7 +147,7 @@ pub fn button(label: &'static str, on: bool) -> Div {
         .text_color(rgb(if on { INK } else { INK2 }))
         .when(on, |d| d.bg(rgb(0x2b2f38)))
         .hover(|s| s.bg(rgb(0x2b2f38)).text_color(rgb(INK)))
-        .child(label)
+        .child(label.into())
 }
 
 /// Small window buttons, drawn because icon fonts differ between systems.
@@ -158,6 +158,9 @@ pub enum Shape {
     Restore,
     Close,
     Expand,
+    Back,
+    Forward,
+    Less,
 }
 
 pub fn icon(shape: Shape, color: u32) -> impl IntoElement {
@@ -169,6 +172,9 @@ pub fn icon(shape: Shape, color: u32) -> impl IntoElement {
             &[(0.5, 2.5), (7.5, 2.5), (7.5, 9.5), (0.5, 9.5), (0.5, 2.5)],
             &[(2.5, 2.5), (2.5, 0.5), (9.5, 0.5), (9.5, 7.5), (7.5, 7.5)],
         ],
+        Shape::Back => &[&[(7., 0.5), (2.5, 5.), (7., 9.5)]],
+        Shape::Forward => &[&[(3., 0.5), (7.5, 5.), (3., 9.5)]],
+        Shape::Less => &[&[(1., 5.), (9., 5.)]],
         Shape::Close => &[&[(0.5, 0.5), (9.5, 9.5)], &[(9.5, 0.5), (0.5, 9.5)]],
         Shape::Expand => &[
             &[(5.5, 0.5), (9.5, 0.5), (9.5, 4.5)],

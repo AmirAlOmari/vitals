@@ -35,8 +35,11 @@ enum Setting {
 
 const INTERVALS: [u64; 3] = [500, 1000, 2000];
 
-const KEYS: [(&str, &str); 16] = [
+const KEYS: [(&str, &str); 19] = [
     ("l h d w", "Live, last hour, day or week"),
+    ("o y", "Last 30 days or year"),
+    ("+ -", "Zoom in on the chosen moment, or out"),
+    (", .", "Go back or forward by half the time shown"),
     ("← →", "Look back in time (Shift: faster)"),
     ("e", "The same moment on the next chart"),
     ("n b", "Next or last number in this chart"),
@@ -50,7 +53,7 @@ const KEYS: [(&str, &str); 16] = [
     ("Esc", "Back"),
     ("q", "Quit"),
     ("", ""),
-    ("Mouse", "Click a chart, or a title for more numbers."),
+    ("Mouse", "Click a chart, or drag to zoom in. Click its title for more numbers."),
     ("", "Shift+drag selects text in most terminals."),
 ];
 

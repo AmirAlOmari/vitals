@@ -145,7 +145,7 @@ impl Render for Strip {
         let spark = |metric: usize, area: &chart::Area| {
             let values = v.session.charts.recent(metric, POINTS / 2);
             let series = vec![Series { values, peaks: Vec::new(), color: rgb(BLUE) }];
-            let marks = Marks { hover: None, pinned: None };
+            let marks = Marks::default();
             div().w(px(44.)).h(px(20.)).ml_auto().mr(px(14.)).child(chart::lines(
                 series,
                 POINTS / 2,

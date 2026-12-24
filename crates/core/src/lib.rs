@@ -9,7 +9,6 @@
 //! says what a purist would have done instead.
 
 pub mod alerts;
-pub mod extras;
 pub mod format;
 pub mod history;
 pub mod insight;

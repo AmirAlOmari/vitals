@@ -45,6 +45,11 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
     Range(Range),
+    /// Back to the latest readings.
+    Latest,
+    ZoomOut,
+    /// Whether forward in time.
+    Move(bool),
     Tab(Tab),
     Chart(Chart),
     /// The title of a chart, for its next number.
@@ -78,6 +83,8 @@ pub struct App {
     pub detail: Option<Detail>,
     /// The chart that a moment chosen with the keys belongs to.
     pub chart: Chart,
+    /// Where on a chart the mouse button went down, and where the mouse is now, in slots.
+    pub drag: Option<(Chart, usize, usize)>,
     pub overlay: Option<Overlay>,
     pub alerts: VecDeque<(Alert, Instant)>,
     /// A busy copy that was asked to unload once.
@@ -108,6 +115,7 @@ impl App {
             model: None,
             detail: None,
             chart: Chart::Cpu,
+            drag: None,
             overlay: None,
             alerts: VecDeque::new(),
             confirm_unload: None,
@@ -170,7 +178,10 @@ impl App {
             KeyCode::End => self.select(isize::MAX / 2),
             KeyCode::Enter => self.act(),
             KeyCode::Esc => {
-                if self.detail.take().is_none() {
+                if self.detail.take().is_some() {
+                } else if self.session.charts.zoomed() {
+                    self.session.charts.unzoom();
+                } else {
                     self.alerts.clear();
                 }
                 self.confirm_unload = None;
@@ -194,6 +205,12 @@ impl App {
             'h' => self.session.charts.set_range(Range::Hour),
             'd' => self.session.charts.set_range(Range::Day),
             'w' => self.session.charts.set_range(Range::Week),
+            'o' => self.session.charts.set_range(Range::Month),
+            'y' => self.session.charts.set_range(Range::Year),
+            '+' | '=' => self.zoom(true),
+            '-' => self.zoom(false),
+            ',' | '<' => self.session.charts.move_by_half(false),
+            '.' | '>' => self.session.charts.move_by_half(true),
             'e' => self.next_chart(),
             'n' => self.session.charts.next(self.chart, true),
             'b' => self.session.charts.next(self.chart, false),
@@ -201,6 +218,10 @@ impl App {
             '?' => self.overlay = Some(Overlay::Keys),
             _ => {}
         }
+    }
+
+    fn zoom(&mut self, closer: bool) {
+        self.session.charts.zoom(closer, self.detail.as_ref().map(|d| d.t));
     }
 
     fn sort(&mut self, by: Sort) {
@@ -317,8 +338,18 @@ impl App {
         });
     }
 
+    /// The slot at a column of the screen, which may be left or right of the chart.
+    fn slot_at(&self, chart: Chart, column: u16) -> Option<usize> {
+        let area = self.targets.iter().find(|t| t.1 == Target::Chart(chart))?.0;
+        let x = column.clamp(area.x, area.right() - 1) - area.x;
+        Some(plot::slot_at(x, area.width, self.session.charts.slots()))
+    }
+
     fn on_mouse(&mut self, m: MouseEvent) -> bool {
         let at = Position::new(m.column, m.row);
+        if !matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_)) {
+            self.drag = None;
+        }
         match m.kind {
             _ if self.overlay.is_some() => {
                 let closes = matches!(m.kind, MouseEventKind::Down(_));
@@ -333,14 +364,19 @@ impl App {
                 };
                 match target {
                     Target::Range(r) => self.session.charts.set_range(r),
+                    Target::Latest => self.session.charts.unzoom(),
+                    Target::ZoomOut => self.session.charts.zoom(false, None),
+                    Target::Move(forward) => self.session.charts.move_by_half(forward),
                     Target::Tab(t) => self.open(t),
                     Target::Title(c) => {
                         self.chart = c;
                         self.session.charts.next(c, true);
                     }
                     Target::Chart(c) => {
-                        let slots = self.session.charts.slots();
-                        self.explain(c, plot::slot_at(at.x - area.x, area.width, slots));
+                        if let Some(back) = self.slot_at(c, at.x) {
+                            self.explain(c, back);
+                            self.drag = Some((c, back, back));
+                        }
                     }
                     Target::List(tab, first) => {
                         self.tab = tab;
@@ -351,6 +387,19 @@ impl App {
                         }
                     }
                 }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.session.charts.can_zoom() => {
+                let Some((chart, from, to)) = self.drag else { return false };
+                let now = self.slot_at(chart, at.x).unwrap_or(to);
+                self.drag = Some((chart, from, now));
+                return now != to;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some((_, from, to)) = self.drag.take().filter(|d| d.1 != d.2) else {
+                    return false;
+                };
+                self.session.charts.select(from, to);
+                self.detail = None;
             }
             MouseEventKind::ScrollUp => self.select(-3),
             MouseEventKind::ScrollDown => self.select(3),

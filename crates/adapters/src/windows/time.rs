@@ -4,7 +4,7 @@ use vitals_core::ports::LocalTime;
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::*;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 pub struct WindowsTime;
 
@@ -14,7 +14,11 @@ impl LocalTime for WindowsTime {
     }
 
     fn weekday(&self, unix: f64) -> String {
-        weekday(unix)
+        date(unix, w!("ddd d"))
+    }
+
+    fn date(&self, unix: f64) -> String {
+        date(unix, w!("d MMM"))
     }
 }
 
@@ -37,10 +41,9 @@ fn clock(unix: f64, seconds: bool) -> String {
     String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
 }
 
-/// Like "Tue 22".
-fn weekday(unix: f64) -> String {
+fn date(unix: f64, format: PCWSTR) -> String {
     let mut buf = [0u16; 40];
-    let (time, format) = (local(unix), w!("ddd d"));
+    let time = local(unix);
     let n = unsafe {
         GetDateFormatEx(None, ENUM_DATE_FORMATS_FLAGS(0), Some(&time), format, Some(&mut buf), None)
     };

@@ -9,12 +9,14 @@ pub type Area = Rc<Cell<Bounds<Pixels>>>;
 
 /// How many of `slots` back the pointer is, or `None` when outside the plot.
 pub fn sample_at(area: &Area, pos: Point<Pixels>, slots: usize) -> Option<usize> {
+    area.get().contains(&pos).then(|| nearest_sample(area, pos, slots))
+}
+
+/// The same for a pointer that may have left the plot.
+pub fn nearest_sample(area: &Area, pos: Point<Pixels>, slots: usize) -> usize {
     let b = area.get();
-    if !b.contains(&pos) || b.size.width <= px(0.) {
-        return None;
-    }
-    let f = (pos.x - b.left()) / b.size.width;
-    Some(((1.0 - f) * (slots - 1) as f32).round() as usize)
+    let f = (pos.x - b.left()) / b.size.width.max(px(1.));
+    ((1.0 - f.clamp(0.0, 1.0)) * (slots - 1) as f32).round() as usize
 }
 
 /// Lines at the top, middle and bottom, where the scale's three labels sit.
@@ -34,10 +36,13 @@ pub struct Series {
     pub color: Rgba,
 }
 
+#[derive(Default)]
 pub struct Marks {
     pub hover: Option<usize>,
     /// A clicked moment that stays marked.
     pub pinned: Option<usize>,
+    /// From where to where the pointer is being dragged.
+    pub selected: Option<(usize, usize)>,
 }
 
 /// Lines over a shared 0..`max` scale, newest at the right. The first series gets a soft fill.
@@ -95,6 +100,12 @@ pub fn lines(
                         window.paint_path(p, s.color);
                     }
                 }
+            }
+            if let Some((a, b2)) = marks.selected {
+                let (left, right) = (b.right() - step * a.max(b2) as f32, a.min(b2));
+                let width = b.right() - step * right as f32 - left;
+                let band = Bounds::new(point(left, b.top()), size(width, b.size.height));
+                window.paint_quad(fill(band, rgba(0xffffff28)));
             }
             for (back, color, w) in
                 [(marks.hover, 0xffffff50, px(1.)), (marks.pinned, 0xffffffb0, px(1.))]

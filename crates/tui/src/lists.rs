@@ -228,7 +228,8 @@ impl App {
             };
             let top = self.session.highest_temp(t);
             let limit = or_dash(t.limit.map(degrees)).style(dim());
-            Row::new([Cell::from(t.name.clone()), show(t.celsius), show(top), limit])
+            let top = top.map_or_else(|| or_dash(None).style(dim()), show);
+            Row::new([Cell::from(t.name.clone()), show(t.celsius), top, limit])
         });
         let mut notes = vec![self.session.temps_note().to_string()];
         if self.os.cpu_temp.as_ref().is_some_and(|x| matches!(x.state(), Extra::Off(_))) {

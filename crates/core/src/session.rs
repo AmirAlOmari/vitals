@@ -242,22 +242,30 @@ impl Session {
         self.snap.temps.iter().find(|t| t.part == Part::Gpu)
     }
 
-    /// The highest temperature of a part, in the time the charts show.
-    pub fn highest_temp(&self, t: &Temp) -> f32 {
+    /// The highest temperature of a part, in the time the charts show, if it was known then.
+    pub fn highest_temp(&self, t: &Temp) -> Option<f32> {
         let highest = match self.charts.range {
             Range::Live => self.hottest.get(&t.name).copied(),
             _ => self.charts.highest_of(&metrics::temp_key(&t.name)),
         };
-        highest.unwrap_or(t.celsius).max(t.celsius)
+        if self.charts.zoomed() {
+            return highest;
+        }
+        Some(highest.unwrap_or(t.celsius).max(t.celsius))
     }
 
     /// What the highest temperatures and the limits mean.
     pub fn temps_note(&self) -> &'static str {
         match self.charts.range {
+            _ if self.charts.zoomed() => {
+                "Highest in the time shown. Limit is where the maker warns."
+            }
             Range::Live => "Highest since Vitals started. Limit is where the maker warns.",
             Range::Hour => "Highest in the last hour. Limit is where the maker warns.",
             Range::Day => "Highest in the last 24 hours. Limit is where the maker warns.",
             Range::Week => "Highest in the last 7 days. Limit is where the maker warns.",
+            Range::Month => "Highest in the last 30 days. Limit is where the maker warns.",
+            Range::Year => "Highest in the last year. Limit is where the maker warns.",
         }
     }
 
@@ -303,8 +311,7 @@ fn is_lm_studio(p: &Proc) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extras::More;
-    use crate::history::{Entry, NamedCauses, Record};
+    use crate::history::{Grain, NamedCauses, Row};
     use crate::model::{Net, Volume};
     use std::io;
     use std::sync::Mutex;
@@ -320,26 +327,27 @@ mod tests {
         }
     }
     struct Nothing;
-    impl MoreLog for Nothing {
-        fn read(&self, _: u32, _: u32, _: &mut dyn FnMut(MoreItem)) {}
+    impl HistoryReader for Nothing {
+        fn read(&self, _: Grain, _: u32, _: u32, _: &mut dyn FnMut(Item)) {}
     }
     impl HistoryLog for Nothing {
-        fn load(&mut self, _: u32) -> Vec<Record> {
-            Vec::new()
-        }
         fn names(&self) -> Vec<String> {
             Vec::new()
         }
-        fn append(&mut self, _: &[Entry], _: &[String], _: u32) -> io::Result<()> {
+        fn append(
+            &mut self,
+            _: Grain,
+            _: &[Row],
+            _: &[String],
+            _: &[String],
+            _: u32,
+        ) -> io::Result<()> {
             Ok(())
         }
-        fn causes(&self, _: u32) -> Option<NamedCauses> {
+        fn causes(&self, _: Grain, _: u32) -> Option<NamedCauses> {
             None
         }
-        fn append_more(&mut self, _: &[More], _: &[String], _: u32) -> io::Result<()> {
-            Ok(())
-        }
-        fn more(&self) -> Box<dyn MoreLog> {
+        fn reader(&self) -> Box<dyn HistoryReader> {
             Box::new(Nothing)
         }
     }
@@ -359,6 +367,9 @@ mod tests {
         }
         fn weekday(&self, _: f64) -> String {
             "Tue 22".into()
+        }
+        fn date(&self, _: f64) -> String {
+            "22 Dec".into()
         }
     }
 
@@ -396,7 +407,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!(s.cpu_temp().map(|t| (t.celsius, s.highest_temp(t))), Some((70.0, 80.0)));
+        assert_eq!(s.cpu_temp().map(|t| (t.celsius, s.highest_temp(t))), Some((70.0, Some(80.0))));
         assert_eq!(s.lm_usage().vram, 3);
         assert!(s.net_total.0 > 0.0);
         assert_eq!(s.warning(Chart::Disk), Some((Tone::Warn, "Low space")));

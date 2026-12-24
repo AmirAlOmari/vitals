@@ -1,7 +1,6 @@
 //! Everything the core needs from outside, as traits.
 
-use super::extras::{More, Pair};
-use super::history::{Entry, NamedCauses, Record};
+use super::history::{Causes, Grain, NamedCauses, Pair, Row};
 use super::lm;
 use super::model::{Gpu, GpuUses, LinuxGuests, Snapshot, Temp};
 use super::requests::Request;
@@ -51,39 +50,44 @@ pub trait SettingsStore {
     fn save(&self, s: &Settings) -> io::Result<()>;
 }
 
-/// The saved ten-second records.
+/// The saved records of both kinds.
 pub trait HistoryLog {
-    /// Deletes what is older than the day of `since`, and returns the rest, oldest first.
-    fn load(&mut self, since: u32) -> Vec<Record>;
     /// The program names known so far, in order.
     fn names(&self) -> Vec<String>;
-    /// `names` holds all names that [`Entry::causes`] counts through. Only new ones have to be
-    /// written. Does nothing while another copy of Vitals records the same readings.
-    fn append(&mut self, entries: &[Entry], names: &[String], keep_since: u32) -> io::Result<()>;
+    /// Adds records and deletes those from before `keep_since`, or a bit less of them. `keys` says
+    /// what the values are, and `names` holds all names that [`Row::causes`] counts through. Only
+    /// new ones have to be written. Does nothing while another copy of Vitals records the same
+    /// readings.
+    fn append(
+        &mut self,
+        grain: Grain,
+        rows: &[Row],
+        keys: &[String],
+        names: &[String],
+        keep_since: u32,
+    ) -> io::Result<()>;
     /// What was busy during the record at `t`.
+    fn causes(&self, grain: Grain, t: u32) -> Option<NamedCauses>;
+    /// Reads on any thread, and while more is added.
+    fn reader(&self) -> Box<dyn HistoryReader>;
+}
+
+pub trait HistoryReader: Send {
+    /// Hands over what was saved from one time to before another.
     ///
-    /// PERF: a pure model would make the causes part of [`Record`]. They would take most of its
-    /// memory, all week long, and are only looked at after a click. So they stay in the file and
-    /// the core knows that this one call reads from disk.
-    fn causes(&self, t: u32) -> Option<NamedCauses>;
-    /// Like [`HistoryLog::append`], for all other numbers. `keys` says what each of them is.
-    fn append_more(&mut self, records: &[More], keys: &[String], keep_since: u32)
-    -> io::Result<()>;
-    /// Reads what [`HistoryLog::append_more`] saved, on any thread and while more is added.
-    fn more(&self) -> Box<dyn MoreLog>;
+    /// PERF: a pure port would return whole records, in order. Instead each file's numbers are
+    /// handed over as they lie there, so those of the same time may come in two parts, and the first
+    /// part of a later record before the second of an earlier one. That saves copying a hundred
+    /// thousand of them for a sum that doesn't care.
+    fn read(&self, grain: Grain, from: u32, to: u32, f: &mut dyn FnMut(Item));
 }
 
-pub trait MoreLog: Send {
-    /// Hands over what was saved between two times, oldest first. Some records from the same days
-    /// may come along.
-    fn read(&self, from: u32, to: u32, f: &mut dyn FnMut(MoreItem));
-}
-
-pub enum MoreItem<'a> {
+pub enum Item<'a> {
     /// What the values that follow are, until the next keys.
     Keys(&'a [String]),
-    /// The time and one value per key.
-    Values(u32, &'a [Pair]),
+    /// The time, one value per key, and with the main numbers what was busy. The programs are
+    /// numbered as in [`HistoryLog::names`].
+    Values(u32, &'a [Pair], Option<&'a Causes>),
 }
 
 pub trait RequestLog: Send {
@@ -203,4 +207,6 @@ pub trait LocalTime {
     fn clock(&self, unix: f64, seconds: bool) -> String;
     /// Like "Tue 22".
     fn weekday(&self, unix: f64) -> String;
+    /// Like "22 Dec".
+    fn date(&self, unix: f64) -> String;
 }

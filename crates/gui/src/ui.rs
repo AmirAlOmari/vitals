@@ -23,7 +23,7 @@ use vitals_core::model::Snapshot;
 use vitals_core::ports::*;
 use vitals_core::session::Session;
 use vitals_core::settings::Sort;
-use vitals_core::timeline::{Chart, DOWN, Detail, READ, Range, UP, WRITE};
+use vitals_core::timeline::{Chart, DOWN, Detail, READ, Range, Timeline, UP, WRITE};
 use widgets::*;
 
 /// How long a start in the tray waits for the icon to appear before opening the window instead.
@@ -38,6 +38,7 @@ pub struct Vitals {
     detail: Option<Detail>,
     areas: HashMap<Chart, Area>,
     hover: Option<(Chart, usize)>,
+    drag: Option<timeline::Drag>,
     settings_open: bool,
     editing: Option<LimitEdit>,
     lm_tab: LmTab,
@@ -112,6 +113,7 @@ impl Vitals {
             detail: None,
             areas: HashMap::new(),
             hover: None,
+            drag: None,
             settings_open: false,
             editing: None,
             lm_tab: LmTab::Requests,
@@ -152,7 +154,7 @@ impl Vitals {
                 self.session.settings.maximized,
                 &screens,
             ),
-            window_min_size: Some(size(px(440.), px(360.))),
+            window_min_size: Some(size(px(480.), px(360.))),
             app_id: Some("vitals".into()),
             titlebar: Some(TitlebarOptions {
                 title: Some("Vitals".into()),
@@ -368,7 +370,16 @@ impl Vitals {
             "h" => self.set_range(Range::Hour, cx),
             "d" => self.set_range(Range::Day, cx),
             "w" => self.set_range(Range::Week, cx),
+            "o" => self.set_range(Range::Month, cx),
+            "y" => self.set_range(Range::Year, cx),
+            "+" | "=" | "add" => self.zoom(true, cx),
+            "-" | "subtract" => self.zoom(false, cx),
+            "left" | "," => self.change_time(cx, |charts| charts.move_by_half(false)),
+            "right" | "." => self.change_time(cx, |charts| charts.move_by_half(true)),
             "escape" if self.settings_open => self.toggle_settings(cx),
+            "escape" if self.detail.is_none() && self.session.charts.zoomed() => {
+                self.change_time(cx, Timeline::unzoom);
+            }
             "escape" => {
                 self.detail = None;
                 cx.notify();
@@ -389,9 +400,11 @@ impl Vitals {
         let (wide, roomy) = (width > px(820.), width >= px(680.));
         let ranges = Range::ALL.map(|(range, label)| {
             button(label, self.session.charts.range == range)
+                .when(!roomy, |d| d.px(px(5.)))
                 .id(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
         });
+        let picked = self.picked_time(cx);
         let paused = self.session.paused();
         let frame = self.desktop.frame(window);
         let control = |area, shape: Shape, hover: u32| {
@@ -463,7 +476,10 @@ impl Vitals {
                     .items_center()
                     .gap(px(4.))
                     .pr(px(8.))
-                    .children(ranges)
+                    .map(|d| match picked {
+                        Some(picked) => d.child(picked),
+                        None => d.children(ranges),
+                    })
                     .child(div().w(px(6.)))
                     // Still reachable in a narrow window: Space, and the settings.
                     .when(roomy || paused, |d| {
@@ -828,7 +844,10 @@ impl Vitals {
                 }))
                 .child(name_cell().truncate().child(t.name.clone()))
                 .child(cell().text_color(color(t.celsius)).child(degrees(t.celsius)))
-                .child(cell().text_color(color(top)).child(degrees(top)))
+                .child(match top {
+                    Some(top) => cell().text_color(color(top)).child(degrees(top)),
+                    None => cell().text_color(rgb(INK3)).child("–"),
+                })
                 .child(cell().text_color(rgb(INK3)).child(t.limit.map_or("–".into(), degrees)))
         });
         let rows: Vec<_> = rows.collect();

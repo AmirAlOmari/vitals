@@ -5,13 +5,101 @@ use super::chart::{self, Marks, Series};
 use super::widgets::*;
 use gpui::prelude::*;
 use gpui::*;
-use vitals_core::timeline::{Chart, Detail, Range};
+use vitals_core::timeline::{Chart, Detail, Range, Timeline};
+
+/// The left mouse button went down on a chart, and may be dragged across the time to zoom in on.
+pub(super) struct Drag {
+    chart: Chart,
+    from: usize,
+    to: usize,
+    start: Pixels,
+    /// Whether it moved far enough not to be a click.
+    moved: bool,
+}
+
+const CLICK: Pixels = px(5.);
 
 impl Vitals {
     pub fn set_range(&mut self, range: Range, cx: &mut Context<Self>) {
-        self.session.charts.set_range(range);
+        self.change_time(cx, |charts| charts.set_range(range));
+    }
+
+    /// Changes which time the charts show.
+    pub(super) fn change_time(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Timeline)) {
+        f(&mut self.session.charts);
+        // Slots now stand for other times.
         self.hover = None;
+        self.drag = None;
         cx.notify();
+    }
+
+    /// Zooms around the point under the mouse or the chosen moment, if there is one.
+    pub(super) fn zoom(&mut self, closer: bool, cx: &mut Context<Self>) {
+        let interval = self.session.interval();
+        let under = self.hover.map(|h| self.session.charts.time_at(h.1, interval));
+        let around = under.or(self.detail.as_ref().map(|d| d.t));
+        self.change_time(cx, |charts| charts.zoom(closer, around));
+    }
+
+    /// The time the user picked with buttons to move on, in place of the ranges.
+    pub(super) fn picked_time(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let label = self.session.charts.zoom_label(&*self.session.time)?;
+        let tool = |shape: Shape| {
+            div()
+                .id(("time", shape as usize))
+                .flex_none()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x2b2f38)))
+                .child(icon(shape, INK2))
+        };
+        let step = |shape, forward| {
+            tool(shape).on_click(cx.listener(move |this, _, _, cx| {
+                this.change_time(cx, |charts| charts.move_by_half(forward));
+            }))
+        };
+        let shown = div()
+            .min_w_0()
+            .truncate()
+            .px(px(9.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .bg(rgb(PICKED))
+            .text_size(px(12.))
+            .child(label);
+        let less = tool(Shape::Less).on_click(cx.listener(|this, _, _, cx| {
+            this.change_time(cx, |charts| charts.zoom(false, None));
+        }));
+        let close = tool(Shape::Close).on_click(cx.listener(|this, _, _, cx| {
+            this.change_time(cx, Timeline::unzoom);
+        }));
+        let row = div().min_w_0().flex().items_center().gap(px(2.));
+        let row = row.child(step(Shape::Back, false)).child(shown);
+        Some(row.child(step(Shape::Forward, true)).child(less).child(close))
+    }
+
+    /// The mouse moved with the button down, maybe out of the chart already.
+    fn move_drag(&mut self, chart: Chart, to: Point<Pixels>, area: &chart::Area) {
+        let charts = &self.session.charts;
+        if let Some(d) = self.drag.as_mut().filter(|d| d.chart == chart && charts.can_zoom()) {
+            d.moved |= (to.x - d.start).abs() >= CLICK;
+            d.to = chart::nearest_sample(area, to, charts.slots());
+        }
+    }
+
+    /// The button was let go, on the chart or outside.
+    fn drop_drag(&mut self, chart: Chart, cx: &mut Context<Self>) {
+        let Some(d) = self.drag.take_if(|d| d.chart == chart) else { return };
+        if d.moved {
+            self.change_time(cx, |charts| charts.select(d.from, d.to));
+        } else {
+            self.explain(chart, d.from);
+            cx.notify();
+        }
     }
 
     pub(super) fn plot(&mut self, id: Chart, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -26,32 +114,54 @@ impl Vitals {
         let series: Vec<Series> = series.collect();
         let hover = self.hover.filter(|h| h.0 == id).map(|h| h.1);
         let pinned = self.detail.as_ref().and_then(|d| t.back_of(d.t, interval));
+        let drag = self.drag.as_ref().filter(|d| d.chart == id && d.moved);
+        let marks = Marks { hover, pinned, selected: drag.map(|d| (d.from, d.to)) };
         let time = &*self.session.time;
         let tip = hover.and_then(|back| t.reading(id, back, interval, time));
 
         let area = self.areas.entry(id).or_default().clone();
-        let (hit, clicked) = (area.clone(), area.clone());
+        let (hit, clicked, left) = (area.clone(), area.clone(), area.clone());
         let plot = div()
             .id(("plot", id as usize))
             .relative()
             .flex_1()
             .min_w_0()
             .cursor_pointer()
-            .child(chart::lines(series, slots, scale.max, Marks { hover, pinned }, rgb(GRID), area))
+            .child(chart::lines(series, slots, scale.max, marks, rgb(GRID), area))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 let next = chart::sample_at(&hit, e.position, slots).map(|b| (id, b));
-                if next != this.hover {
-                    this.hover = next;
+                let mut changed = next != this.hover;
+                this.hover = next;
+                // Let go where the window didn't notice.
+                if !e.dragging() {
+                    changed |= this.drag.take().is_some();
+                }
+                this.move_drag(id, e.position, &hit);
+                if changed {
                     cx.notify();
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    if let Some(back) = chart::sample_at(&clicked, e.position, slots) {
-                        this.explain(id, back);
-                        cx.notify();
-                    }
+                cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                    this.drag = chart::sample_at(&clicked, e.position, slots).map(|at| Drag {
+                        chart: id,
+                        from: at,
+                        to: at,
+                        start: e.position.x,
+                        moved: false,
+                    });
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| this.drop_drag(id, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseUpEvent, _, cx| {
+                    this.move_drag(id, e.position, &left);
+                    this.drop_drag(id, cx);
                 }),
             )
             .on_hover(cx.listener(|this, inside: &bool, _, cx| {
