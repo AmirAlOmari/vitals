@@ -11,7 +11,6 @@ use vitals_adapters::files::recorder::Recorder;
 use vitals_adapters::files::requests::RequestFile;
 use vitals_adapters::files::settings::SettingsFile;
 use vitals_adapters::{lm_studio, os};
-use vitals_core::ports::SettingsStore;
 use vitals_core::sampler::{self, Control};
 use vitals_core::session::{Parts, Session};
 
@@ -26,13 +25,22 @@ fn main() {
     if std::env::args().any(|a| a == "--dump") {
         return println!("{}", vitals_adapters::dump());
     }
+    // Without a console nobody would see why the program is gone.
+    #[cfg(windows)]
+    {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            usual(info);
+            ui::desktop::complain(&format!("Vitals ran into a problem and has to end.\n\n{info}"));
+        }));
+    }
     let dir = vitals_adapters::data_dir();
     if !os::first_copy(&dir) {
         return;
     }
     os::refresh_autostart();
     let store = Box::new(SettingsFile(dir.clone()));
-    let settings = store.load();
+    let (settings, settings_problem) = store.load();
     let control = Control::new(&settings);
     let recorder = Recorder::new(dir.clone());
     let requests = RequestFile::new(dir.clone(), recorder.clone());
@@ -47,7 +55,16 @@ fn main() {
         let os = os::os();
         let (time, words) = (os.time.clone(), os.words);
         let setup = ui::Setup {
-            session: Session::new(Parts { control, models, settings, store, history, time, words }),
+            session: Session::new(Parts {
+                control,
+                models,
+                settings,
+                settings_problem,
+                store,
+                history,
+                time,
+                words,
+            }),
             os,
             desktop: ui::desktop::of_this_system(),
             samples,

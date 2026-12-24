@@ -4,7 +4,14 @@ use super::{Desktop, Frame};
 use ::windows::Win32::Foundation::*;
 use ::windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
 use ::windows::Win32::UI::WindowsAndMessaging::*;
+use ::windows::core::{HSTRING, w};
 use gpui::{Pixels, Size, Window, WindowBounds, WindowKind};
+
+/// Shows a message on top of everything, and waits until it is closed.
+pub fn complain(text: &str) {
+    let style = MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST;
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Vitals"), style) };
+}
 
 pub struct WindowsDesktop;
 

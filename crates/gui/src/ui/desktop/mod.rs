@@ -19,6 +19,16 @@ pub fn of_this_system() -> Rc<dyn Desktop> {
     return Rc::new(windows::WindowsDesktop);
 }
 
+/// Tells the user why Vitals is about to end. Returns once they had a chance to see it.
+pub fn complain(text: &str) {
+    eprintln!("{text}");
+    #[cfg(windows)]
+    windows::complain(text);
+    // A notification was sent, by a thread that ends with the program.
+    #[cfg(target_os = "linux")]
+    std::thread::sleep(std::time::Duration::from_secs(1));
+}
+
 /// Who draws the main window's title bar and moves the window.
 // No system uses all of them.
 #[allow(dead_code)]

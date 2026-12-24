@@ -168,8 +168,17 @@ impl Vitals {
             vitals.update(cx, |v, cx| v.attach(window, cx));
             vitals
         });
-        cx.spawn(async move |_, _| {
-            opening.await.expect("open window");
+        cx.spawn(async move |this, cx| {
+            let Err(e) = opening.await else { return };
+            let text = format!("Vitals can't open its window, so it has to end.\n\n{e}");
+            let _ = this.update(cx, |v, _| {
+                v.session.finish();
+                if let Some(t) = v.tray.as_ref().filter(|_| !v.desktop.can_hide()) {
+                    t.notify("Vitals can't open its window", &e.to_string());
+                }
+            });
+            desktop::complain(&text);
+            let _ = this.update(cx, |v, cx| v.quit(cx));
         })
         .detach();
     }
@@ -351,6 +360,11 @@ impl Vitals {
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Ctrl+C doesn't mean sorting by CPU.
+        let held = &e.keystroke.modifiers;
+        if held.control || held.alt || held.platform {
+            return;
+        }
         if self.edit_key(&e.keystroke.key) {
             return cx.notify();
         }
@@ -516,8 +530,8 @@ impl Vitals {
             })
     }
 
-    /// The coloured note in the corner of a card, if there is cause for one.
-    /// A warning, or which number the chart shows.
+    /// What goes in the corner of a card: a warning, and which number the chart shows if it isn't the
+    /// usual one.
     fn beside_title(&self, chart: Chart, cx: &mut Context<Self>) -> Option<Div> {
         let warning = self.session.warning(chart).map(|(t, text)| pill(tone(t), text));
         let both = [self.chip(chart, cx), warning];
