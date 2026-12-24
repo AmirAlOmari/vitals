@@ -83,15 +83,21 @@ struct Names {
     count: usize,
     /// By the caller's number.
     translated: Vec<u16>,
-    /// Whether the file has to be written from scratch.
-    damaged: bool,
+    /// Whether the last line has no end, because a crash or a full drive cut it off.
+    cut_off: bool,
 }
 
-fn read_names(dir: &Path) -> (Vec<String>, bool) {
-    let text = std::fs::read(dir.join("names.txt")).unwrap_or_default();
+fn names_path(dir: &Path) -> PathBuf {
+    dir.join("names.txt")
+}
+
+fn read_names(dir: &Path) -> io::Result<(Vec<String>, bool)> {
+    let text = match std::fs::read(names_path(dir)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        other => other?,
+    };
     let names = String::from_utf8_lossy(&text).lines().map(String::from).collect();
-    // A last line without its end was cut off by a crash.
-    (names, !text.ends_with(b"\n"))
+    Ok((names, !text.is_empty() && !text.ends_with(b"\n")))
 }
 
 impl HistoryFiles {
@@ -102,38 +108,53 @@ impl HistoryFiles {
 
     /// Adds the names that the file doesn't have yet, and returns the caller's numbers in the
     /// file's terms.
-    fn save_names(&mut self, names: &[String]) -> io::Result<&[u16]> {
-        let known = self.names.get_or_insert_with(|| {
-            let (names, damaged) = read_names(&self.dir);
-            let ids = names.iter().enumerate().rev().map(|(i, n)| (n.clone(), i as u16)).collect();
-            Names { ids, count: names.len(), translated: Vec::new(), damaged }
-        });
-        let path = self.dir.join("names.txt");
-        if known.damaged {
-            let text: String = read_names(&self.dir).0.iter().flat_map(|n| [n, "\n"]).collect();
-            std::fs::write(&path, text)?;
-            known.damaged = false;
-        }
-        let more = &names[known.translated.len()..];
-        let new: Vec<&String> = more.iter().filter(|n| !known.ids.contains_key(*n)).collect();
-        if !new.is_empty() {
-            let text: String = new.iter().flat_map(|n| [n, "\n"]).collect();
-            OpenOptions::new().append(true).open(path)?.write_all(text.as_bytes())?;
-        }
-        for name in new {
-            // Number 0 means "none", which is also all that is left once numbers run out.
-            let id = u16::try_from(known.count).unwrap_or(0);
-            known.ids.insert(name.clone(), id);
-            known.count += 1;
-        }
-        known.translated.extend(more.iter().map(|n| known.ids[n]));
-        Ok(&known.translated)
+    fn save_names(&mut self, names: &[String]) -> io::Result<Vec<u16>> {
+        let mut known = match self.names.take() {
+            Some(known) => known,
+            None => {
+                let (names, cut_off) = read_names(&self.dir)?;
+                // Of names that are there twice, the first one counts.
+                let ids = names.iter().enumerate().rev();
+                let ids = ids.map(|(i, n)| (n.clone(), number(i))).collect();
+                Names { ids, count: names.len(), translated: Vec::new(), cut_off }
+            }
+        };
+        // If this fails, some of it may be in the file. What we know is dropped then, so that the
+        // next try reads the file again instead of counting on from a wrong number.
+        add_names(&self.dir, &mut known, names)?;
+        Ok(self.names.insert(known).translated.clone())
     }
+}
+
+/// Number 0 means "none", which is also all that is left once numbers run out.
+fn number(place: usize) -> u16 {
+    u16::try_from(place).unwrap_or(0)
+}
+
+fn add_names(dir: &Path, known: &mut Names, names: &[String]) -> io::Result<()> {
+    let more = &names[known.translated.len()..];
+    let new: Vec<&String> = more.iter().filter(|n| !known.ids.contains_key(*n)).collect();
+    if !new.is_empty() {
+        // The rest of a line that was cut off stays as a name nobody has. All others keep their
+        // numbers.
+        let end = if known.cut_off { "\n" } else { "" };
+        let lines = new.iter().flat_map(|n| [n.as_str(), "\n"]);
+        let text: String = std::iter::once(end).chain(lines).collect();
+        let mut file = OpenOptions::new().create(true).append(true).open(names_path(dir))?;
+        file.write_all(text.as_bytes())?;
+        known.cut_off = false;
+    }
+    for name in new {
+        known.ids.insert(name.clone(), number(known.count));
+        known.count += 1;
+    }
+    known.translated.extend(more.iter().map(|n| known.ids[n]));
+    Ok(())
 }
 
 impl HistoryLog for HistoryFiles {
     fn names(&self) -> Vec<String> {
-        read_names(&self.dir).0
+        read_names(&self.dir).unwrap_or_default().0
     }
 
     fn append(
@@ -148,7 +169,7 @@ impl HistoryLog for HistoryFiles {
             return Ok(());
         }
         std::fs::create_dir_all(&self.dir)?;
-        let ids = self.save_names(names)?.to_vec();
+        let ids = self.save_names(names)?;
         let main = series(grain)[0];
         let half_done = self.half_done[grain as usize].take();
         let first = half_done.and_then(|t| rows.iter().position(|r| r.t == t)).map_or(0, |i| i + 1);
@@ -175,7 +196,7 @@ impl HistoryLog for HistoryFiles {
         file.read_to_end(&mut bytes).ok()?;
         let found = bytes.as_chunks::<RECORD>().0.iter().find(|b| b[..4] == t.to_le_bytes())?;
         // Read again every time, which is after a click: another copy may have added some.
-        let names = read_names(&self.dir).0;
+        let names = read_names(&self.dir).unwrap_or_default().0;
         let name = |id: u16| names.get(id as usize).cloned().unwrap_or_default();
         Some(decode(found).1.map(|g| g.map(|(id, v)| (name(id), v))))
     }
@@ -393,6 +414,30 @@ mod tests {
             c.name(causes[0][0].0).to_string()
         };
         assert_eq!([0, 10, 20].map(|t| name(&mut c, t)), ["game", "browser", "game"]);
+    }
+
+    #[test]
+    fn names_stay_right_after_a_failed_write() {
+        let d = Dir::new("names");
+        let mut files = d.files();
+        std::fs::create_dir_all(&d.0).unwrap();
+        let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(files.save_names(&names(&["", "a"])).unwrap(), [0, 1]);
+        // As on a full drive: nothing of it is written, and another time only half of it.
+        let path = names_path(&d.0);
+        let kept = d.0.join("kept");
+        std::fs::rename(&path, &kept).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(files.save_names(&names(&["", "a", "bee", "cat"])).is_err());
+        assert!(files.save_names(&names(&["", "a", "bee", "cat"])).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&kept, &path).unwrap();
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"bee\nca").unwrap();
+        let ids = files.save_names(&names(&["", "a", "bee", "cat", "dog"])).unwrap();
+        let (saved, cut_off) = read_names(&d.0).unwrap();
+        assert!(!cut_off);
+        assert_eq!(saved, ["", "a", "bee", "ca", "cat", "dog"]);
+        assert_eq!(ids, [0, 1, 2, 4, 5]);
     }
 
     /// What the file says about one number, as the start of each record with its values.
