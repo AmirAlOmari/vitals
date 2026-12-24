@@ -115,9 +115,17 @@ impl Vitals {
         let hover = self.hover.filter(|h| h.0 == id).map(|h| h.1);
         let pinned = self.detail.as_ref().and_then(|d| t.back_of(d.t, interval));
         let drag = self.drag.as_ref().filter(|d| d.chart == id && d.moved);
-        let marks = Marks { hover, pinned, selected: drag.map(|d| (d.from, d.to)) };
-        let time = &*self.session.time;
-        let tip = hover.and_then(|back| t.reading(id, back, interval, time));
+        let alerts = self.session.alerts_in(id).into_iter().map(|a| a.0).collect();
+        let marks = Marks { hover, pinned, selected: drag.map(|d| (d.from, d.to)), alerts };
+        let tip = hover.and_then(|back| {
+            let values = t.reading(id, back, interval, &*self.session.time)?;
+            let alerts = self
+                .session
+                .alerts_at(id, back)
+                .into_iter()
+                .map(|title| div().text_color(rgb(WARN)).child(title.to_string()));
+            Some(div().child(values).children(alerts))
+        });
 
         let area = self.areas.entry(id).or_default().clone();
         let (hit, clicked, left) = (area.clone(), area.clone(), area.clone());
@@ -127,7 +135,7 @@ impl Vitals {
             .flex_1()
             .min_w_0()
             .cursor_pointer()
-            .child(chart::lines(series, slots, scale.max, marks, rgb(GRID), area))
+            .child(chart::lines(series, slots, scale.max, marks, [GRID, WARN].map(rgb), area))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 let next = chart::sample_at(&hit, e.position, slots).map(|b| (id, b));
                 let mut changed = next != this.hover;

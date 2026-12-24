@@ -37,6 +37,22 @@ impl Unit {
         }
     }
 
+    /// For the head of a column whose values are written without [`Unit::format`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Unit::Percent => "%",
+            Unit::Rate(_) => "bytes/s",
+            Unit::Bytes => "bytes",
+            Unit::Celsius => "C",
+            Unit::Ghz => "GHz",
+            Unit::Mhz => "MHz",
+            Unit::Watts => "W",
+            Unit::Millis => "ms",
+            Unit::Count => "",
+            Unit::Tokens => "tok/s",
+        }
+    }
+
     /// A scale that `highest` fits on.
     pub fn scale(self, highest: f32) -> Scale {
         match self {

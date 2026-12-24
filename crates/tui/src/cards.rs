@@ -290,12 +290,14 @@ impl App {
         let metrics = t.metrics(chart);
         let lines = metrics.iter().zip(colors).map(|(m, (c, deep))| (t.line(*m), c, deep));
         let mark = self.detail.as_ref().and_then(|d| t.back_of(d.t, interval));
+        let alerts = self.session.alerts_in(chart).into_iter().map(|a| a.0);
         let widget = Plot {
             lines: lines.collect(),
             slots: t.slots(),
             max: scale.max,
             mark,
             selected: self.drag.filter(|d| d.0 == chart && d.1 != d.2).map(|d| (d.1, d.2)),
+            alerts: (alerts.collect(), tone(Tone::Warn)),
             solid: rich().then_some(shade),
         };
         f.render_widget(widget, plot);

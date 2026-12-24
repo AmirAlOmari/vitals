@@ -47,7 +47,7 @@ fn fit(text: &str, width: usize) -> String {
 struct List {
     /// Names and widths of the columns after the first, which takes what is left.
     columns: Vec<(String, u16)>,
-    first: &'static str,
+    first: Line<'static>,
     rows: Vec<Row<'static>>,
     /// Below the rows, where there is room.
     notes: Vec<String>,
@@ -63,41 +63,49 @@ impl App {
             self.targets.push((Rect { height: 1, ..area }, Target::Tab(self.system_tab)));
             return self.busy(f, area, &d);
         }
-        let label = |t: Tab, style| {
+        let new = self.session.new_alerts;
+        let label = |t: Tab, short: bool, style| {
             let symbol = icon(match t {
                 Tab::Processes => icon::VIEW_LIST,
                 Tab::Temperatures => icon::THERMOMETER,
+                Tab::Alerts => icon::ALERT,
                 Tab::Requests => icon::HISTORY,
                 Tab::Models => icon::BRAIN,
                 Tab::Speed => icon::SPEEDOMETER,
             });
-            Span::styled(format!(" {symbol}{} ", t.label()), style)
+            let count = if t == Tab::Alerts && new > 0 { format!(" {new}") } else { String::new() };
+            let name = if short { t.short_label() } else { t.label() };
+            Span::styled(format!(" {symbol}{name}{count} "), style)
         };
-        let all: usize = tabs.iter().map(|t| label(*t, dim()).width()).sum();
+        let fits = |short: &bool| {
+            let all: usize = tabs.iter().map(|t| label(*t, *short, dim()).width()).sum();
+            all + 4 <= area.width as usize
+        };
         let mut title = Line::default();
-        if all + 4 <= area.width as usize {
+        if let Some(short) = [false, true].into_iter().find(fits) {
             for &t in tabs {
                 let style = match t == shown {
                     true if t == self.tab => chosen(),
                     true => bold(),
                     false => dim(),
                 };
-                let label = label(t, style);
+                let label = label(t, short, style);
                 let x = area.x + 1 + title.width() as u16;
                 let at = Rect::new(x, area.y, label.width() as u16, 1);
                 self.targets.push((at, Target::Tab(t)));
                 title.spans.push(label);
             }
         } else {
-            title.spans.push(label(shown, chosen()));
+            title.spans.push(label(shown, false, chosen()));
         }
         let mut inner = boxed(f, area, title, Vec::new());
         if shown == Tab::Temperatures && inner.height >= 13 && inner.width >= 22 {
             inner = self.temperature_chart(f, inner);
         }
         let list = match shown {
-            Tab::Processes => Ok(self.processes()),
+            Tab::Processes => Ok(self.processes(inner.width)),
             Tab::Temperatures => self.temperatures(),
+            Tab::Alerts => self.past_alerts(),
             Tab::Requests => self.requests(inner.width),
             Tab::Models => self.models(inner.width),
             Tab::Speed => return self.speed(f, inner),
@@ -152,14 +160,21 @@ impl App {
         }
     }
 
-    fn processes(&self) -> List {
+    fn processes(&self, width: u16) -> List {
         let sort = self.session.settings.sort;
-        let columns = [
+        let mut columns = vec![
             ("CPU", 7, Sort::Cpu),
             ("Memory", 9, Sort::Mem),
             ("GPU", 6, Sort::Gpu),
             ("VRAM", 8, Sort::Vram),
+            ("I/O", 11, Sort::Io),
         ];
+        // What isn't sorted by gives way, so that names stay readable.
+        let hidden = if sort == Sort::Io { Sort::Vram } else { Sort::Io };
+        if width < 86 {
+            columns.retain(|c| c.2 != hidden);
+        }
+        let shown = |by: Sort| columns.iter().any(|c| c.2 == by);
         let head = |(name, width, by): (&str, u16, Sort)| {
             (if by == sort { format!("{name} ↓") } else { name.into() }, width)
         };
@@ -179,18 +194,52 @@ impl App {
                 name.push(Span::styled(label, dim()));
             }
             let cpu = right(format!("{:.1}%", p.cpu));
-            rows.push(Row::new([
+            let mut cells = vec![
                 Cell::from(Line::from(name)),
                 if p.cpu >= 0.05 { cpu } else { cpu.style(dim()) },
                 right(bytes(p.mem as f64)),
                 or_dash((p.gpu >= 0.5).then(|| percent(p.gpu))),
-                or_dash((p.vram > 0).then(|| bytes(p.vram as f64))),
-            ]));
+            ];
+            if shown(Sort::Vram) {
+                cells.push(or_dash((p.vram > 0).then(|| bytes(p.vram as f64))));
+            }
+            if shown(Sort::Io) {
+                // Less than that would only flicker.
+                cells.push(or_dash((p.io >= 1024.0).then(|| rate(p.io))));
+            }
+            rows.push(Row::new(cells));
             if open {
                 rows.extend(self.guest_rows());
             }
         }
-        List { columns: columns.map(head).into(), first: "Name", rows, notes: Vec::new() }
+        let mut notes = Vec::new();
+        let first = match &self.session.find {
+            None => "Name".into(),
+            Some(text) => {
+                if rows.is_empty() {
+                    notes.push("No program of that name is running.".into());
+                }
+                let cursor = if self.typing { "▏" } else { "  Esc: all" };
+                Line::from(vec!["Find: ".into(), Span::styled(text.clone(), bold()), cursor.into()])
+            }
+        };
+        List { columns: columns.into_iter().map(head).collect(), first, rows, notes }
+    }
+
+    fn past_alerts(&self) -> Result<List, String> {
+        let past = &self.session.past_alerts;
+        if past.is_empty() {
+            return Err(self.session.no_alerts().into());
+        }
+        let rows = past.iter().rev().map(|p| {
+            let body = Span::styled(format!("  {}", p.alert.body), dim());
+            let when = right(self.session.charts.moment(p.at, &*self.session.time)).style(dim());
+            let what = Line::from(vec![Span::raw(p.alert.title.clone()), body]);
+            Row::new([Cell::from(what), when])
+        });
+        let notes = vec!["Enter shows that time in the charts.".to_string()];
+        let columns = vec![("When".to_string(), 17)];
+        Ok(List { columns, first: "What".into(), rows: rows.collect(), notes })
     }
 
     fn guest_rows(&self) -> Vec<Row<'static>> {
@@ -236,7 +285,7 @@ impl App {
             notes.push("The CPU's is optional. Turn it on in the settings (s).".into());
         }
         let columns = [("Now", 8), ("Highest", 8), ("Limit", 8)].map(|c| (c.0.to_string(), c.1));
-        Ok(List { columns: columns.into(), first: "Part", rows: rows.collect(), notes })
+        Ok(List { columns: columns.into(), first: "Part".into(), rows: rows.collect(), notes })
     }
 
     fn no_requests(&self) -> String {
@@ -273,7 +322,7 @@ impl App {
             Row::new(cells)
         });
         let columns = columns.into_iter().map(|c| (c.0.to_string(), c.1)).collect();
-        Ok(List { columns, first: "Model", rows: rows.collect(), notes: Vec::new() })
+        Ok(List { columns, first: "Model".into(), rows: rows.collect(), notes: Vec::new() })
     }
 
     fn models(&mut self, width: u16) -> Result<List, String> {
@@ -309,7 +358,7 @@ impl App {
         let rows = rows.collect();
         let columns = columns.into_iter().map(|c| (c.0.to_string(), c.1)).collect();
         let notes = self.session.lm.action_error.iter().cloned().collect();
-        Ok(List { columns, first: "Model", rows, notes })
+        Ok(List { columns, first: "Model".into(), rows, notes })
     }
 
     /// What Enter does to a model, or what is happening to it.
@@ -387,6 +436,9 @@ impl App {
                 name => format!("{name} "),
             };
             lines.push(Line::from(vec![Span::styled(name, dim()), r.into()]));
+        }
+        for title in back.map_or(vec![], |b| s.alerts_at(d.chart, b)) {
+            lines.push(Line::styled(title.to_string(), tone(Tone::Warn)));
         }
         if let Some(n) = d.note().filter(|_| inner.height >= 12) {
             lines.push(Line::styled(n, dim()));

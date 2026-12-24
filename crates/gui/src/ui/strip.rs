@@ -151,7 +151,7 @@ impl Render for Strip {
                 POINTS / 2,
                 100.0,
                 marks,
-                rgba(0),
+                [rgba(0); 2],
                 area.clone(),
             ))
         };

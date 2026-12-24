@@ -19,24 +19,35 @@ use vitals_core::timeline::{Chart, Detail, Range};
 pub enum Tab {
     Processes,
     Temperatures,
+    Alerts,
     Requests,
     Models,
     Speed,
 }
 
 impl Tab {
-    pub const SYSTEM: [Tab; 2] = [Tab::Processes, Tab::Temperatures];
+    pub const SYSTEM: [Tab; 3] = [Tab::Processes, Tab::Temperatures, Tab::Alerts];
     pub const LM: [Tab; 3] = [Tab::Requests, Tab::Models, Tab::Speed];
-    pub const ALL: [Tab; 5] =
-        [Tab::Processes, Tab::Temperatures, Tab::Requests, Tab::Models, Tab::Speed];
+    pub const ALL: [Tab; 6] =
+        [Tab::Processes, Tab::Temperatures, Tab::Alerts, Tab::Requests, Tab::Models, Tab::Speed];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Processes => "Processes",
             Tab::Temperatures => "Temperatures",
+            Tab::Alerts => "Alerts",
             Tab::Requests => "Requests",
             Tab::Models => "Models",
             Tab::Speed => "Speed by length",
+        }
+    }
+
+    /// For when the others leave little room.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Tab::Temperatures => "Temps",
+            Tab::Speed => "Speed",
+            _ => self.label(),
         }
     }
 }
@@ -87,6 +98,8 @@ pub struct App {
     pub alerts: VecDeque<(Alert, Instant)>,
     /// A busy copy that was asked to unload once.
     pub confirm_unload: Option<String>,
+    /// Whether keys go into the name to look for.
+    pub typing: bool,
     /// The Linux side of the process list, while it is open.
     pub guests: Option<Box<dyn GuestWatch>>,
     /// Where things were drawn last.
@@ -116,6 +129,7 @@ impl App {
             overlay: None,
             alerts: VecDeque::new(),
             confirm_unload: None,
+            typing: false,
             guests: None,
             targets: Vec::new(),
             wake: Arc::default(),
@@ -130,6 +144,9 @@ impl App {
             self.bell = true;
         }
         self.alerts.retain(|a| a.1.elapsed() < ALERT_TIME);
+        if self.tab == Tab::Alerts {
+            self.session.new_alerts = 0;
+        }
     }
 
     /// Whether another thread has changed something.
@@ -160,6 +177,9 @@ impl App {
         if self.overlay.is_some() {
             return self.overlay_key(k.code);
         }
+        if self.typing && self.find_key(k.code) {
+            return;
+        }
         let far = if k.modifiers.contains(KeyModifiers::SHIFT) { 10 } else { 1 };
         match k.code {
             KeyCode::Char(c) => self.on_letter(c.to_ascii_lowercase()),
@@ -178,6 +198,7 @@ impl App {
                 if self.detail.take().is_some() {
                 } else if self.session.charts.zoomed() {
                     self.session.charts.unzoom();
+                } else if self.session.find.take().is_some() {
                 } else {
                     self.alerts.clear();
                 }
@@ -198,6 +219,13 @@ impl App {
             'm' => self.sort(Sort::Mem),
             'g' => self.sort(Sort::Gpu),
             'v' => self.sort(Sort::Vram),
+            'i' => self.sort(Sort::Io),
+            'f' | '/' => {
+                self.open(Tab::Processes);
+                self.session.find.get_or_insert_default();
+                self.typing = true;
+            }
+            'a' => self.open(Tab::Alerts),
             'l' => self.session.charts.set_range(Range::Live),
             'h' => self.session.charts.set_range(Range::Hour),
             'd' => self.session.charts.set_range(Range::Day),
@@ -215,6 +243,27 @@ impl App {
             '?' => self.overlay = Some(Overlay::Keys),
             _ => {}
         }
+    }
+
+    /// Handles a key while the name of a program is being typed, unless it is one for the list.
+    fn find_key(&mut self, key: KeyCode) -> bool {
+        let Some(text) = &mut self.session.find else { return false };
+        match key {
+            KeyCode::Esc => (self.session.find, self.typing) = (None, false),
+            KeyCode::Enter | KeyCode::Tab => {
+                // What was found stays, and letters are shortcuts again.
+                if text.trim().is_empty() {
+                    self.session.find = None;
+                }
+                self.typing = false;
+            }
+            KeyCode::Backspace => _ = text.pop(),
+            KeyCode::Char(c) if text.chars().count() < 40 => text.push(c),
+            KeyCode::Char(_) => {}
+            _ => return false,
+        }
+        self.selected[Tab::Processes as usize] = 0;
+        true
     }
 
     fn zoom(&mut self, closer: bool) {
@@ -235,7 +284,11 @@ impl App {
         } else {
             self.lm_tab = tab;
         }
+        if tab == Tab::Alerts {
+            self.session.new_alerts = 0;
+        }
         self.confirm_unload = None;
+        self.typing = false;
     }
 
     fn next_tab(&mut self, by: usize) {
@@ -286,7 +339,7 @@ impl App {
                 let speeds = self.session.lm.speed_by_length(None);
                 self.focus = speeds.and_then(|s| s.models.into_iter().nth(self.selected[i]));
             }
-            Tab::Processes | Tab::Temperatures => self.detail = None,
+            Tab::Processes | Tab::Temperatures | Tab::Alerts => self.detail = None,
             Tab::Requests => {}
         }
     }
@@ -295,12 +348,28 @@ impl App {
         self.session.lm.model_lines().ok()?.into_iter().nth(row).map(|l| l.key)
     }
 
-    /// Enter: opens WSL in the process list, and loads or unloads the selected model.
+    /// Enter: opens WSL in the process list, shows the time of an alert, and loads or unloads the
+    /// selected model.
     fn act(&mut self) {
         match self.tab {
             Tab::Processes => self.toggle_guests(),
+            Tab::Alerts => self.look_at_alert(),
             Tab::Models => self.change_model(),
             _ => {}
+        }
+    }
+
+    fn look_at_alert(&mut self) {
+        // The newest is on top.
+        let past = &self.session.past_alerts;
+        let Some(i) = past.len().checked_sub(self.selected[Tab::Alerts as usize] + 1) else {
+            return;
+        };
+        let Some(alert) = past.get(i).cloned() else { return };
+        self.detail = self.session.look_at(&alert);
+        // That of the temperatures is only there with their list.
+        if let Some(chart) = alert.alert.chart.filter(|c| *c != Chart::Temps) {
+            self.chart = chart;
         }
     }
 

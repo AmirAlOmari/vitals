@@ -63,8 +63,17 @@ impl App {
             _ => Span::styled(format!("Up {}", duration(s.uptime_s)), dim()),
         };
         let name = Span::styled(format!(" {}Vitals", icon(icon::HEART_PULSE)), bold());
-        f.render_widget(Line::from(vec![name, "  ".into(), state]), area);
+        let mut left = Line::from(vec![name, "  ".into(), state]);
         let charts = &self.session.charts;
+        // The settings say where to get it.
+        if let Some(new) = self.session.newer_version().filter(|_| !charts.zoomed()) {
+            let new = Span::styled(format!("  {new} is out"), Style::new().fg(blue()));
+            if area.width >= 72 {
+                left.spans.push(new);
+            }
+        }
+        let taken = area.x + (left.width() as u16 + 1).max(28);
+        f.render_widget(left, area);
         // From right to left.
         let switches: Vec<(String, bool, Target)> = match charts.zoom_label(&*self.session.time) {
             Some(label) => vec![
@@ -87,7 +96,7 @@ impl App {
             let label = Span::styled(label, if on { chosen() } else { dim() });
             let width = label.width() as u16;
             // Rather no switch than one on top of the name.
-            if right < area.x + 28 + width {
+            if right < taken + width {
                 break;
             }
             right -= width;
@@ -116,11 +125,12 @@ impl App {
         }
         let act = match self.tab {
             Tab::Models => Some(("Enter", "load or unload")),
+            Tab::Alerts => Some(("Enter", "show that time")),
             Tab::Processes if self.os.guests.is_some() => Some(("Enter", "open WSL")),
             _ => None,
         };
         let keys = [("q", "quit"), ("?", "keys"), ("s", "settings"), ("Tab", "next list")];
-        let more = [("←→", "look back"), ("↑↓", "select")];
+        let more = [("←→", "look back"), ("↑↓", "select"), ("f", "find")];
         let mut line = Line::default();
         for (key, what) in keys.into_iter().chain(act).chain(more) {
             let next =

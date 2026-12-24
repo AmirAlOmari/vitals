@@ -9,6 +9,7 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
+use vitals_adapters::releases;
 use vitals_core::alerts::RULES;
 use vitals_core::ports::Extra;
 
@@ -29,11 +30,12 @@ enum Setting {
     CpuTemp,
     TokenStats,
     Icons,
+    Updates,
 }
 
 const INTERVALS: [u64; 3] = [500, 1000, 2000];
 
-const KEYS: [(&str, &str); 19] = [
+const KEYS: [(&str, &str); 21] = [
     ("l h d w", "Live, last hour, day or week"),
     ("o y", "Last 30 days or year"),
     ("+ -", "Zoom in on the chosen moment, or out"),
@@ -43,8 +45,10 @@ const KEYS: [(&str, &str); 19] = [
     ("n b", "Next or last number in this chart"),
     ("Tab", "Next list"),
     ("↑ ↓", "Select in the list"),
-    ("Enter", "Load or unload a model, open WSL"),
-    ("c m g v", "Sort by CPU, memory, GPU, VRAM"),
+    ("Enter", "Load or unload a model, open WSL or an alert"),
+    ("c m g v i", "Sort by CPU, memory, GPU, VRAM, I/O"),
+    ("f", "Find a program"),
+    ("a", "Past alerts"),
     ("1 2 3", "Update every 0.5, 1 or 2 seconds"),
     ("Space", "Pause"),
     ("s", "Settings"),
@@ -62,7 +66,7 @@ impl App {
             all.extend(self.session.rules().into_iter().map(Setting::Rule));
         }
         all.extend(self.os.cpu_temp.as_ref().map(|_| Setting::CpuTemp));
-        all.extend([Setting::TokenStats, Setting::Icons]);
+        all.extend([Setting::TokenStats, Setting::Icons, Setting::Updates]);
         all
     }
 
@@ -104,6 +108,7 @@ impl App {
             Setting::Alerts => s.settings.alerts ^= true,
             Setting::Rule(i) => s.settings.limits.0[i].on ^= true,
             Setting::TokenStats => s.toggle_token_stats(),
+            Setting::Updates => s.settings.updates ^= true,
             Setting::Icons => {
                 s.settings.icons = Some(!rich());
                 set_rich(s.settings.icons);
@@ -139,7 +144,7 @@ impl App {
                 let inner = popup(f, area, 58, KEYS.len() as u16, icon::KEYBOARD, "Keys");
                 for (y, (key, what)) in (0..inner.height).zip(KEYS) {
                     let line =
-                        Line::from(vec![Span::styled(format!("{key:<9}"), bold()), what.into()]);
+                        Line::from(vec![Span::styled(format!("{key:<10}"), bold()), what.into()]);
                     f.render_widget(line, Rect { y: inner.y + y, height: 1, ..inner });
                 }
             }
@@ -163,7 +168,7 @@ impl App {
         }
         let used = (visible.min(all.len()) as u16 + 1).min(inner.height);
         let note = Rect { y: inner.y + used, height: inner.height - used, ..inner };
-        say(f, note, self.setting_note(all[row]));
+        say(f, note, &self.setting_note(all[row]));
     }
 
     fn setting(&self, what: Setting) -> (String, String) {
@@ -189,6 +194,7 @@ impl App {
             }
             Setting::TokenStats => ("LM Studio token stats".into(), on(s.token_stats())),
             Setting::Icons => ("Icons and smooth charts".into(), on(rich())),
+            Setting::Updates => ("Look for new versions".into(), on(s.settings.updates)),
             Setting::CpuTemp => {
                 let state = self.os.cpu_temp.as_ref().map(|x| x.state());
                 let value = match state {
@@ -200,15 +206,23 @@ impl App {
         }
     }
 
-    fn setting_note(&self, what: Setting) -> &'static str {
-        match what {
+    fn setting_note(&self, what: Setting) -> String {
+        let text = match what {
             Setting::Interval => "Change with ← and →.",
             Setting::Alerts => "Shown at the bottom, with the terminal's bell.",
             Setting::Rule(_) => "Space switches it, ← and → move the limit.",
             Setting::TokenStats => "Uses about 210 MB while a model is loaded.",
             Setting::Icons => "Needs a Nerd Font. Turn it off if you see boxes instead of icons.",
             Setting::CpuTemp => self.os.cpu_temp.as_ref().map_or("", |x| x.state().note()),
-        }
+            Setting::Updates => {
+                let what = match self.session.newer_version() {
+                    Some(new) => format!("Version {new} is at {}.", releases::PAGE),
+                    None => self.session.updates_note().into(),
+                };
+                return format!("{what} This is {}.", vitals_core::VERSION);
+            }
+        };
+        text.into()
     }
 }
 

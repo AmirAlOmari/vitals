@@ -416,6 +416,14 @@ impl Timeline {
         self.show_time(from + by, to + by);
     }
 
+    /// Shows an hour around a moment, or more if only the coarse records reach back that far.
+    pub fn look_at(&mut self, t: f64) {
+        if !self.can_zoom() {
+            self.range = Range::Hour;
+        }
+        self.show_time(t - 1800.0, t + 1800.0);
+    }
+
     fn show_time(&mut self, from: f64, to: f64) {
         if !self.can_zoom() {
             return;
@@ -455,6 +463,12 @@ impl Timeline {
         })
     }
 
+    /// When something was, like "11:02 AM", with the day if that is needed.
+    pub fn moment(&self, t: f64, time: &dyn LocalTime) -> String {
+        let clock = time.clock(t, false);
+        if now() - t < 12.0 * 3600.0 { clock } else { format!("{}, {clock}", day(t, time)) }
+    }
+
     // ---- readings ----
 
     fn ring(&self, metric: usize) -> &Ring {
@@ -463,6 +477,11 @@ impl Timeline {
 
     pub fn last(&self, metric: usize) -> f32 {
         self.ring(metric).last()
+    }
+
+    /// When the last reading was taken.
+    pub fn latest(&self) -> f64 {
+        self.moments.back().map_or_else(now, |m| m.0)
     }
 
     /// How many points a chart has.

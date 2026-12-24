@@ -1,5 +1,6 @@
 //! Everything the core needs from outside, as traits.
 
+use super::alerts::PastAlert;
 use super::history::{Causes, Grain, NamedCauses, Pair, Row};
 use super::lm;
 use super::model::{Gpu, GpuUses, LinuxGuests, Snapshot, Temp};
@@ -93,6 +94,19 @@ pub enum Item<'a> {
 pub trait RequestLog: Send {
     fn load(&self) -> Vec<Request>;
     fn append(&self, requests: &[Request]) -> io::Result<()>;
+}
+
+pub trait AlertLog {
+    /// The most recent ones, oldest first.
+    fn load(&self) -> Vec<PastAlert>;
+    /// Does nothing while another copy of Vitals records, which sees the same.
+    fn append(&self, alert: &PastAlert) -> io::Result<()>;
+}
+
+/// Where new versions of Vitals come from.
+pub trait Releases: Send + Sync {
+    /// The number of the latest one, like "0.1.38". Blocks while it asks. `None` if that failed.
+    fn latest(&self) -> Option<String>;
 }
 
 /// A local program that runs language models.

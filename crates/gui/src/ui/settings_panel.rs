@@ -4,6 +4,7 @@ use super::Vitals;
 use super::widgets::*;
 use gpui::prelude::*;
 use gpui::*;
+use vitals_adapters::releases;
 use vitals_core::alerts::RULES;
 use vitals_core::ports::Extra;
 
@@ -260,6 +261,29 @@ impl Vitals {
                             .id("s-tokens")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_token_stats(cx))),
                     ),
+            )
+            .child(line("Look for new versions", Some(self.session.updates_note())).child(
+                switch(s.updates).id("s-updates").on_click(cx.listener(|this, _, _, cx| {
+                    this.session.settings.updates ^= true;
+                    cx.notify();
+                })),
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(rgb(INK3))
+                    .flex()
+                    .gap(px(8.))
+                    .child(format!("Vitals {}", vitals_core::VERSION))
+                    .children(self.session.newer_version().map(|version| {
+                        div()
+                            .id("s-newer")
+                            .text_color(rgb(BLUE))
+                            .cursor_pointer()
+                            .child(format!("Get {version}"))
+                            .on_click(|_, _, cx| cx.open_url(releases::PAGE))
+                    })),
             );
         // Covers the window, so a click anywhere else closes the panel.
         div()

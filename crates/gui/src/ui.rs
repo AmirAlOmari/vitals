@@ -2,6 +2,7 @@
 
 mod chart;
 pub mod desktop;
+mod lists;
 mod lm_cards;
 mod lm_tabs;
 mod settings_panel;
@@ -13,10 +14,12 @@ use chart::Area;
 use desktop::{Desktop, Frame};
 use gpui::prelude::*;
 use gpui::*;
+use lists::{LISTS, List, list_note};
 use lm_tabs::LmTab;
 use settings_panel::LimitEdit;
 use std::collections::HashMap;
 use std::rc::Rc;
+use vitals_adapters::releases;
 use vitals_core::format::*;
 use vitals_core::metrics::temp_key;
 use vitals_core::model::Snapshot;
@@ -33,8 +36,11 @@ pub struct Vitals {
     session: Session,
     os: Os,
     desktop: Rc<dyn Desktop>,
-    /// Whether the process card shows temperatures instead.
-    show_temps: bool,
+    /// Where the cards are scrolled to.
+    scroll: ScrollHandle,
+    list: List,
+    /// Whether keys go into the name to look for.
+    typing: bool,
     detail: Option<Detail>,
     areas: HashMap<Chart, Area>,
     hover: Option<(Chart, usize)>,
@@ -109,7 +115,9 @@ impl Vitals {
             session: setup.session,
             os: setup.os,
             desktop: setup.desktop,
-            show_temps: false,
+            scroll: ScrollHandle::new(),
+            list: List::Processes,
+            typing: false,
             detail: None,
             areas: HashMap::new(),
             hover: None,
@@ -218,6 +226,9 @@ impl Vitals {
 
     fn on_sample(&mut self, s: Snapshot, cx: &mut Context<Self>) {
         let alerts = self.session.on_sample(s);
+        if self.list == List::Alerts {
+            self.session.new_alerts = 0;
+        }
         if let Some(t) = &self.tray {
             alerts.into_iter().for_each(|a| t.notify(&a.title, &a.body));
         }
@@ -368,6 +379,9 @@ impl Vitals {
         if self.edit_key(&e.keystroke.key) {
             return cx.notify();
         }
+        if self.find_key(&e.keystroke, cx) {
+            return;
+        }
         match e.keystroke.key.as_str() {
             "space" => self.toggle_pause(cx),
             "1" => self.set_interval(500, cx),
@@ -378,6 +392,12 @@ impl Vitals {
             "m" => self.set_sort(Sort::Mem, cx),
             "g" => self.set_sort(Sort::Gpu, cx),
             "v" => self.set_sort(Sort::Vram, cx),
+            "i" => self.set_sort(Sort::Io, cx),
+            "f" | "/" => self.start_find(cx),
+            "a" => {
+                self.show_list(List::Alerts, cx);
+                self.scroll.scroll_to_top_of_item(LISTS);
+            }
             "s" => self.toggle_settings(cx),
             "k" => self.open_strip(cx),
             "l" => self.set_range(Range::Live, cx),
@@ -394,6 +414,7 @@ impl Vitals {
             "escape" if self.detail.is_none() && self.session.charts.zoomed() => {
                 self.change_time(cx, Timeline::unzoom);
             }
+            "escape" if self.detail.is_none() && self.session.find.is_some() => self.end_find(cx),
             "escape" => {
                 self.detail = None;
                 cx.notify();
@@ -420,6 +441,9 @@ impl Vitals {
         });
         let picked = self.picked_time(cx);
         let paused = self.session.paused();
+        let newer = self.session.newer_version();
+        // Without the room, the button for the settings stands out, and they say it.
+        let hint = newer.is_some() && !wide;
         let frame = self.desktop.frame(window);
         let control = |area, shape: Shape, hover: u32| {
             div()
@@ -470,8 +494,8 @@ impl Vitals {
                             }
                         })
                     })
-                    // The system's own title bar already says it.
-                    .when(frame != Frame::System, |d| {
+                    // The system's own title bar already says it, and a picked time needs the room.
+                    .when(frame != Frame::System && (wide || picked.is_none()), |d| {
                         d.child(div().font_weight(FontWeight::SEMIBOLD).child("Vitals"))
                     })
                     .when(wide, |d| {
@@ -517,8 +541,17 @@ impl Vitals {
                             )
                         })
                     })
+                    .when_some(newer.filter(|_| wide), |d, version| {
+                        d.child(
+                            button(format!("{version} is out"), false)
+                                .text_color(rgb(BLUE))
+                                .id("update")
+                                .on_click(|_, _, cx| cx.open_url(releases::PAGE)),
+                        )
+                    })
                     .child(
                         button("Settings", self.settings_open)
+                            .when(hint, |d| d.text_color(rgb(BLUE)))
                             .id("settings-button")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
                     ),
@@ -745,22 +778,36 @@ impl Vitals {
         card("Network", None).child(legend).child(plot).child(details)
     }
 
-    fn processes(&mut self, cx: &mut Context<Self>) -> Div {
+    /// `room` is the width inside the card.
+    fn processes(&mut self, room: Pixels, cx: &mut Context<Self>) -> Div {
         if let Some(d) = &self.detail {
             return self.busy_card(d, cx);
         }
-        let tabs = [(false, "Processes"), (true, "Temperatures")].map(|(temps, label)| {
-            button(label, self.show_temps == temps).id(label).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.show_temps = temps;
-                    cx.notify();
-                },
-            ))
+        let alerts = match self.session.new_alerts {
+            0 => "Alerts".into(),
+            n => format!("Alerts  ·  {n} new"),
+        };
+        let tabs = [
+            (List::Processes, "Processes".into()),
+            (List::Temperatures, "Temperatures".into()),
+            (List::Alerts, alerts),
+        ]
+        .map(|(list, label)| {
+            button(label, self.list == list)
+                .id(("list", list as usize))
+                .on_click(cx.listener(move |this, _, _, cx| this.show_list(list, cx)))
         });
         let card = card("Details", Some(div().flex().gap(px(2.)).children(tabs)));
-        if self.show_temps {
-            return self.temperatures(card, cx);
+        match self.list {
+            List::Processes => {}
+            List::Temperatures => return self.temperatures(card, cx),
+            List::Alerts => return self.past_alerts(card, cx),
         }
+        // What isn't sorted by gives way, so that names stay readable.
+        let sort = self.session.settings.sort;
+        let all = room >= px(5. * 76. + 150.);
+        let (vram, io) = (all || sort != Sort::Io, all || sort == Sort::Io);
+        let find = self.find_box(cx);
         let head = |label: &'static str, sort: Sort| {
             let on = self.session.settings.sort == sort;
             cell()
@@ -773,12 +820,15 @@ impl Vitals {
         };
         let header = table_row()
             .text_color(rgb(INK3))
-            .child(name_cell().child("Name"))
+            .child(find)
             .child(head("CPU", Sort::Cpu))
             .child(head("Memory", Sort::Mem))
             .child(head("GPU", Sort::Gpu))
-            .child(head("VRAM", Sort::Vram));
-        let rows = self.session.sorted_procs().into_iter().take(40).flat_map(|p| {
+            .when(vram, |d| d.child(head("VRAM", Sort::Vram)))
+            .when(io, |d| d.child(head("I/O", Sort::Io)));
+        let procs = self.session.sorted_procs();
+        let none = procs.is_empty() && self.session.find.is_some();
+        let rows = procs.into_iter().take(40).flat_map(|p| {
             let zero =
                 |on: bool, s: String| cell().text_color(rgb(if on { INK } else { INK3 })).child(s);
             // All of WSL is this one process, so it can be opened up.
@@ -811,13 +861,18 @@ impl Vitals {
                     p.gpu >= 0.5,
                     if p.gpu >= 0.5 { format!("{:.0}%", p.gpu) } else { "–".into() },
                 ))
-                .child(zero(
-                    p.vram > 0,
-                    if p.vram > 0 { bytes(p.vram as f64) } else { "–".into() },
-                ));
+                .when(vram, |d| {
+                    let used = if p.vram > 0 { bytes(p.vram as f64) } else { "–".into() };
+                    d.child(zero(p.vram > 0, used))
+                })
+                .when(io, |d| {
+                    // Less than that would only flicker.
+                    let on = p.io >= 1024.0;
+                    d.child(zero(on, if on { rate(p.io) } else { "–".into() }))
+                });
             [row.into_any_element()]
                 .into_iter()
-                .chain(open.then(|| self.guest_rows().into_any_element()))
+                .chain(open.then(|| self.guest_rows(vram && io).into_any_element()))
         });
         card.child(header).child(
             div()
@@ -827,7 +882,8 @@ impl Vitals {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .children(rows),
+                .children(rows)
+                .when(none, |d| d.child(list_note("No program of that name is running."))),
         )
     }
 
@@ -874,9 +930,9 @@ impl Vitals {
                 .flex()
                 .flex_col()
                 .children(rows)
-                .child(list_note(self.session.temps_note().into()))
+                .child(list_note(self.session.temps_note()))
                 .when(cpu_off, |d| {
-                    d.child(list_note("The CPU's is optional. Turn it on in the settings.".into()))
+                    d.child(list_note("The CPU's is optional. Turn it on in the settings."))
                 }),
         )
     }
@@ -889,7 +945,7 @@ impl Vitals {
         cx.notify();
     }
 
-    fn guest_rows(&self) -> Div {
+    fn guest_rows(&self, five: bool) -> Div {
         let list = div()
             .flex_none()
             .ml(px(4.))
@@ -905,8 +961,7 @@ impl Vitals {
                 .child(cell().child(cpu.map_or("–".into(), |c| format!("{c:.1}%"))))
                 .child(cell().child(bytes(mem as f64)))
                 // Keeps the columns above in line.
-                .child(cell())
-                .child(cell())
+                .children((0..if five { 3 } else { 2 }).map(|_| cell()))
         };
         let note = |text: String| list_note(text);
         let state = self.guests.as_ref().and_then(|w| w.latest());
@@ -964,10 +1019,6 @@ fn resize_edges() -> Vec<Div> {
     ]
 }
 
-fn list_note(text: String) -> Div {
-    div().py(px(3.)).text_size(px(12.)).text_color(rgb(INK2)).child(text)
-}
-
 impl Render for Vitals {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
@@ -991,16 +1042,19 @@ impl Render for Vitals {
             .child(self.lm_studio(cx).col_span(wide).h(px(304.)))
             .child(self.disk(cx).h(px(304.)))
             .child(self.network(cx).h(px(304.)));
+        // Without the gaps and edges.
+        let room = if cols == 4 { (width - px(34.)) / 2. } else { width - px(24.) } - px(30.);
+        let temps = self.list == List::Temperatures;
         // On a wide window the tables take whatever height is left.
         let bottom = div()
             .flex()
             .gap(px(10.))
             // Temperatures come with a chart.
-            .when(cols == 4, |d| d.flex_1().min_h(px(if self.show_temps { 300. } else { 200. })))
+            .when(cols == 4, |d| d.flex_1().min_h(px(if temps { 300. } else { 200. })))
             .when(cols < 4, |d| d.flex_col().flex_none())
             .child(
-                self.processes(cx)
-                    .when(cols < 4, |d| d.h(px(if self.show_temps { 370. } else { 320. })))
+                self.processes(room, cx)
+                    .when(cols < 4, |d| d.h(px(if temps { 370. } else { 320. })))
                     .when(cols == 4, |d| d.flex_1()),
             )
             .child(
@@ -1025,6 +1079,7 @@ impl Render for Vitals {
             .child(
                 div()
                     .id("body")
+                    .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

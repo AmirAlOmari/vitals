@@ -1,12 +1,14 @@
 //! The outside of the onion: each module makes one outside thing fit a port from
 //! `vitals_core::ports`.
 
+pub mod export;
 pub mod files;
 mod icon;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod lm_studio;
 pub mod nvidia;
+pub mod releases;
 #[cfg(windows)]
 pub mod windows;
 

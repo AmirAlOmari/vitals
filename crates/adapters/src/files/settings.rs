@@ -11,8 +11,13 @@ use vitals_core::settings::{Settings, Sort};
 
 pub struct SettingsFile(pub PathBuf);
 
-const SORTS: [(Sort, &str); 4] =
-    [(Sort::Cpu, "cpu"), (Sort::Mem, "memory"), (Sort::Gpu, "gpu"), (Sort::Vram, "vram")];
+const SORTS: [(Sort, &str); 5] = [
+    (Sort::Cpu, "cpu"),
+    (Sort::Mem, "memory"),
+    (Sort::Gpu, "gpu"),
+    (Sort::Vram, "vram"),
+    (Sort::Io, "io"),
+];
 
 const NAME: &str = "settings.json";
 const DAMAGED: &str = "settings.damaged.json";
@@ -127,6 +132,7 @@ fn from_json(v: &Value) -> Settings {
         close_to_tray: flag("close_to_tray", d.close_to_tray),
         tray_hint_shown: flag("tray_hint_shown", d.tray_hint_shown),
         icons: v["terminal_icons"].as_bool(),
+        updates: flag("look_for_updates", d.updates),
     }
 }
 
@@ -150,6 +156,7 @@ fn to_json(s: &Settings) -> Value {
         "close_to_tray": s.close_to_tray,
         "tray_hint_shown": s.tray_hint_shown,
         "terminal_icons": s.icons,
+        "look_for_updates": s.updates,
     })
 }
 
@@ -174,13 +181,14 @@ mod tests {
             compact: true,
             strip_at: Some([-50, 1200]),
             interval_ms: 2000,
-            sort: Sort::Vram,
+            sort: Sort::Io,
             pinned: true,
             token_stats: false,
             alerts: false,
             close_to_tray: false,
             tray_hint_shown: true,
             icons: Some(true),
+            updates: true,
         };
         file.save(&s, &Settings::default()).unwrap();
         assert_eq!(file.load(), (s, None));

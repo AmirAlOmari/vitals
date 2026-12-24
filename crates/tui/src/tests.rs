@@ -9,6 +9,7 @@ use ratatui::crossterm::event::*;
 use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use vitals_core::alerts::{Alert, PastAlert};
 use vitals_core::history::{Grain, NamedCauses, Row};
 use vitals_core::lm::{self, Link, Phase};
 use vitals_core::model::*;
@@ -16,7 +17,8 @@ use vitals_core::ports::*;
 use vitals_core::requests::Request;
 use vitals_core::sampler::Control;
 use vitals_core::session::{Parts, Session};
-use vitals_core::settings::Settings;
+use vitals_core::settings::{Settings, Sort};
+use vitals_core::timeline::Chart;
 
 struct Fake;
 impl HistoryReader for Fake {
@@ -41,6 +43,31 @@ impl HistoryLog for Fake {
     }
     fn reader(&self) -> Box<dyn HistoryReader> {
         Box::new(Fake)
+    }
+}
+impl AlertLog for Fake {
+    fn load(&self) -> Vec<PastAlert> {
+        let alert = |ago: f64, title: &str, key: &str| PastAlert {
+            at: vitals_core::now() - ago,
+            alert: Alert {
+                title: title.into(),
+                body: "It is quite a story, too long for one line of a usual terminal.".into(),
+                chart: Some(Chart::Disk),
+                key: Some(key.into()),
+            },
+        };
+        vec![
+            alert(9e6, "Long ago", "free/C:"),
+            alert(90_000.0, "A drive is hot", "temp/Drive with a very long name indeed"),
+        ]
+    }
+    fn append(&self, _: &PastAlert) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Releases for Fake {
+    fn latest(&self) -> Option<String> {
+        None
     }
 }
 impl SettingsStore for Fake {
@@ -144,6 +171,7 @@ fn snapshot(i: usize) -> Snapshot {
         mem,
         vram: mem / 2,
         gpu: cpu,
+        io: cpu * 1e6,
         ..Default::default()
     };
     let temp = |name: &str, celsius: f32| Temp {
@@ -198,6 +226,8 @@ fn app() -> (App, Arc<Models>) {
         settings_problem: None,
         store: Box::new(Fake),
         history: Box::new(Fake),
+        alerts: Box::new(Fake),
+        releases: Arc::new(Fake),
         time: Rc::new(Fake),
         words,
     });
@@ -307,7 +337,6 @@ fn looks_back_with_keys_and_mouse() {
 
     screen(&mut app, 80, 24);
     let tab = of(&app, Target::Tab(Tab::Temperatures));
-    use vitals_core::timeline::Chart;
     let net = of(&app, Target::Chart(Chart::Net));
     click(&mut app, net.x, net.y);
     let d = app.detail.as_ref().unwrap();
@@ -320,7 +349,7 @@ fn looks_back_with_keys_and_mouse() {
 
 #[test]
 fn shows_every_number_over_time() {
-    use vitals_core::timeline::{Chart, Range};
+    use vitals_core::timeline::Range;
     let (mut app, _) = app();
     for (chart, titles) in [
         (Chart::Cpu, &["CPU: Clock 4.50 GHz", "CPU: Processes", "CPU: Threads", "CPU: Core 1"][..]),
@@ -375,7 +404,7 @@ fn shows_every_number_over_time() {
 
 #[test]
 fn zooms_with_keys_and_mouse() {
-    use vitals_core::timeline::{Chart, Range};
+    use vitals_core::timeline::Range;
     let (mut app, _) = app();
     let mouse = |app: &mut App, kind, column, row| {
         app.on_event(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }))
@@ -425,6 +454,71 @@ fn zooms_with_keys_and_mouse() {
     assert!(!app.session.charts.zoomed() && app.session.charts.range == Range::Day);
     press(&mut app, KeyCode::Char(','));
     assert!(app.session.charts.zoomed());
+}
+
+#[test]
+fn finds_programs() {
+    let (mut app, _) = app();
+    let type_in = |app: &mut App, text: &str| {
+        text.chars().for_each(|c| press(app, KeyCode::Char(c)));
+    };
+    type_in(&mut app, "fquite");
+    let all = screen(&mut app, 80, 24);
+    assert!(all.contains("Find: quite▏") && all.contains("a program with"), "{all}");
+    assert!(!all.contains("vmmemWSL") && !app.quit, "{all}");
+    // Letters are shortcuts again, and what was found stays.
+    press(&mut app, KeyCode::Enter);
+    type_in(&mut app, "m");
+    assert!(app.session.settings.sort == Sort::Mem);
+    assert!(!screen(&mut app, 80, 24).contains("vmmemWSL"));
+    type_in(&mut app, "fx");
+    assert!(screen(&mut app, 80, 24).contains("No program of that name"));
+    press(&mut app, KeyCode::Backspace);
+    assert!(screen(&mut app, 80, 24).contains("Find: quite▏"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.session.find.is_none() && screen(&mut app, 80, 24).contains("vmmemWSL"));
+    type_in(&mut app, "f");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.session.find.is_none(), "nothing to look for");
+}
+
+#[test]
+fn shows_who_reads_and_writes() {
+    let (mut app, _) = app();
+    let all = screen(&mut app, 80, 24);
+    assert!(all.contains("VRAM") && !all.contains("I/O"), "{all}");
+    press(&mut app, KeyCode::Char('i'));
+    let all = screen(&mut app, 80, 24);
+    assert!(
+        all.contains("I/O ↓") && all.contains("28.6 MB/s") && !all.contains("10.0 GB"),
+        "{all}"
+    );
+    let all = screen(&mut app, 100, 24);
+    assert!(all.contains("28.6 MB/s") && all.contains("10.0 GB"), "{all}");
+}
+
+#[test]
+fn looks_at_past_alerts() {
+    let (mut app, _) = app();
+    let hot = |s: &str| s.matches('▼').count();
+    press(&mut app, KeyCode::Char('w'));
+    let all = screen(&mut app, 80, 24);
+    assert_eq!(hot(&all), 1, "one was this week\n{all}");
+    app.session.new_alerts = 2;
+    assert!(screen(&mut app, 80, 24).contains(" Alerts 2 "));
+    press(&mut app, KeyCode::Char('a'));
+    let all = screen(&mut app, 80, 24);
+    assert!(all.contains("A drive is hot  It is quite") && app.session.new_alerts == 0, "{all}");
+    assert!(all.contains("Wed 30, 11:59 PM") && all.contains("30 Sep, 11:59 PM"), "{all}");
+    press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.session.charts.zoomed() && app.chart == Chart::Disk);
+    let all = screen(&mut app, 170, 45);
+    assert!(all.contains("Disk: Drive with a very") && hot(&all) == 1, "{all}");
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.session.charts.zoomed() && app.tab == Tab::Alerts);
+    app.session.past_alerts.clear();
+    assert!(screen(&mut app, 80, 24).contains("No alerts so far"));
 }
 
 #[test]

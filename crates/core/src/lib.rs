@@ -22,6 +22,7 @@ pub mod sampler;
 pub mod session;
 pub mod settings;
 pub mod timeline;
+pub mod updates;
 
 /// The number of the release on GitHub, which its workflow passes in when it builds one.
 pub const VERSION: &str = match option_env!("VITALS_VERSION") {

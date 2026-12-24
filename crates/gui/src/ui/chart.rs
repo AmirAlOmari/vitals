@@ -43,15 +43,18 @@ pub struct Marks {
     pub pinned: Option<usize>,
     /// From where to where the pointer is being dragged.
     pub selected: Option<(usize, usize)>,
+    /// Where something alerted.
+    pub alerts: Vec<usize>,
 }
 
-/// Lines over a shared 0..`max` scale, newest at the right. The first series gets a soft fill.
+/// Lines over a shared 0..`max` scale, newest at the right. The first series gets a soft fill. The
+/// colours are for the grid and for alerts.
 pub fn lines(
     series: Vec<Series>,
     slots: usize,
     max: f32,
     marks: Marks,
-    grid: Rgba,
+    [grid, warn]: [Rgba; 2],
     area: Area,
 ) -> impl IntoElement + use<> {
     let max = max.max(f32::EPSILON);
@@ -106,6 +109,16 @@ pub fn lines(
                 let width = b.right() - step * right as f32 - left;
                 let band = Bounds::new(point(left, b.top()), size(width, b.size.height));
                 window.paint_quad(fill(band, rgba(0xffffff28)));
+            }
+            // Small triangles that hang from the top edge.
+            for back in marks.alerts {
+                let x = b.right() - step * back as f32;
+                let corner = |dx: f32, dy: f32| point(x + px(dx), b.top() + px(dy));
+                polygon(
+                    [corner(-4., 0.), corner(4., 0.), corner(0., 7.)].into_iter(),
+                    warn,
+                    window,
+                );
             }
             for (back, color, w) in
                 [(marks.hover, 0xffffff50, px(1.)), (marks.pinned, 0xffffffb0, px(1.))]

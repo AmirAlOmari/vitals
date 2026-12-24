@@ -3,7 +3,9 @@
 //! A condition must hold for a while before it alerts, and must clearly end before it can alert
 //! again, so a value hovering around its limit doesn't nag.
 
+use super::metrics::temp_key;
 use super::model::{Part, Temp};
+use super::timeline::Chart;
 
 const GB: u64 = 1 << 30;
 
@@ -32,7 +34,21 @@ pub struct Readings {
 pub struct Alert {
     pub title: String,
     pub body: String,
+    /// The chart that shows what it is about, if one does.
+    pub chart: Option<Chart>,
+    /// The number to put into that chart, instead of its usual lines.
+    pub key: Option<String>,
 }
+
+/// An alert, and when it came up in Unix seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PastAlert {
+    pub at: f64,
+    pub alert: Alert,
+}
+
+/// How many past alerts are kept.
+pub const KEEP: usize = 300;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Rule {
@@ -188,6 +204,8 @@ impl Watcher {
                             out.push(Alert {
                                 title: format!("{name} is running out of space"),
                                 body: format!("{} free of {}.", gb(free), gb(total)),
+                                chart: Some(Chart::Disk),
+                                key: Some(format!("free/{name}")),
                             });
                         }
                     }
@@ -262,21 +280,28 @@ fn describe(rule: Rule, at: f64, r: &Readings) -> Alert {
         // Built where the drive or part is known.
         Rule::Disk | Rule::Heat(_) => ("", String::new()),
     };
-    Alert { title: title.into(), body }
+    let (chart, key) = match rule {
+        Rule::Commit => (Chart::Mem, Some("commit")),
+        Rule::Ram => (Chart::Mem, None),
+        Rule::Cpu => (Chart::Cpu, None),
+        _ => (Chart::Vram, None),
+    };
+    Alert { title: title.into(), body, chart: Some(chart), key: key.map(String::from) }
 }
 
 fn too_hot(t: &Temp, at: f64) -> Alert {
-    let what = match t.part {
-        Part::Cpu => "The CPU",
-        Part::Gpu => "The GPU",
-        Part::GpuSpot => "Part of the GPU",
-        Part::Drive => "A drive",
-        Part::Ram => "The RAM",
-        Part::Other => "Part of the computer",
+    let (what, chart) = match t.part {
+        Part::Cpu => ("The CPU", Chart::Cpu),
+        Part::Gpu => ("The GPU", Chart::Gpu),
+        Part::GpuSpot => ("Part of the GPU", Chart::Gpu),
+        Part::Drive => ("A drive", Chart::Disk),
+        Part::Ram => ("The RAM", Chart::Mem),
+        Part::Other => ("Part of the computer", Chart::Temps),
     };
     let body =
         format!("{} is at {:.0} °C and has been over {at:.0} °C for a while.", t.name, t.celsius);
-    Alert { title: format!("{what} is hot"), body }
+    let key = Some(temp_key(&t.name));
+    Alert { title: format!("{what} is hot"), body, chart: Some(chart), key }
 }
 
 fn gb(b: u64) -> String {
@@ -412,6 +437,10 @@ mod tests {
         assert!(alerts(&warm(Part::GpuSpot, 95.0), &l).is_empty());
         let strict = with(Rule::Heat(Part::Cpu), true, 60.0);
         assert_eq!(alerts(&warm(Part::Cpu, 61.0), &strict), ["The CPU is hot"]);
+        let mut w = Watcher::default();
+        let hot = (0..90).flat_map(|t| w.check(t as f64, &warm(Part::Cpu, 61.0), &strict)).next();
+        let hot = hot.map(|a| (a.chart, a.key));
+        assert_eq!(hot, Some((Some(Chart::Cpu), Some("temp/X".into()))), "where to look");
         assert!(
             alerts(&warm(Part::Cpu, 61.0), &with(Rule::Heat(Part::Cpu), false, 60.0)).is_empty()
         );

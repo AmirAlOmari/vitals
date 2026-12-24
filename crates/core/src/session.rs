@@ -7,7 +7,7 @@
 //! [`Snapshot`] and [`lm::State`] as they are. Copying every process and request once a second would
 //! only end up with the same data twice.
 
-use crate::alerts::{Alert, RULES, Readings, Rule, Watcher};
+use crate::alerts::{self, Alert, PastAlert, RULES, Readings, Rule, Watcher};
 use crate::format::{pct, ratio};
 use crate::insight::Tone;
 use crate::lm;
@@ -16,7 +16,8 @@ use crate::model::{Part, Proc, Snapshot, Temp};
 use crate::ports::*;
 use crate::sampler::Control;
 use crate::settings::{Settings, Sort};
-use crate::timeline::{Chart, Range, Timeline};
+use crate::timeline::{Chart, Detail, Range, Timeline};
+use crate::updates::Updates;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -40,6 +41,14 @@ pub struct Session {
     saved: Settings,
     store: Box<dyn SettingsStore>,
     watcher: Watcher,
+    /// Oldest first.
+    pub past_alerts: Vec<PastAlert>,
+    /// How many of those the user hasn't seen in the list. Only counts since the start.
+    pub new_alerts: usize,
+    alert_log: Box<dyn AlertLog>,
+    updates: Updates,
+    /// What the names in the process list have to contain, while the user looks for something.
+    pub find: Option<String>,
     /// To be told with the next reading.
     settings_problem: Option<String>,
     last_sample: Instant,
@@ -55,6 +64,8 @@ pub struct Parts {
     pub settings_problem: Option<String>,
     pub store: Box<dyn SettingsStore>,
     pub history: Box<dyn HistoryLog>,
+    pub alerts: Box<dyn AlertLog>,
+    pub releases: Arc<dyn Releases>,
     pub time: Rc<dyn LocalTime>,
     pub words: Words,
 }
@@ -75,6 +86,11 @@ impl Session {
             settings: p.settings,
             store: p.store,
             watcher: Watcher::default(),
+            past_alerts: p.alerts.load(),
+            new_alerts: 0,
+            alert_log: p.alerts,
+            updates: Updates::new(p.releases, crate::VERSION),
+            find: None,
             settings_problem: p.settings_problem,
             last_sample: Instant::now(),
             started: Instant::now(),
@@ -97,9 +113,28 @@ impl Session {
         let usage = self.snap.procs.iter().any(is_lm_studio).then(|| self.lm_usage());
         self.charts.push(&self.snap, &self.lm, usage.as_ref());
         self.save_settings();
-        let problem = self.settings_problem.take();
-        let problem = problem.map(|body| Alert { title: "Settings were reset".into(), body });
-        problem.into_iter().chain(self.alerts()).collect()
+        self.updates.check(self.settings.updates);
+        let alerts = self.alerts();
+        self.remember(&alerts);
+        let problem = self.settings_problem.take().map(|body| Alert {
+            title: "Settings were reset".into(),
+            body,
+            chart: None,
+            key: None,
+        });
+        problem.into_iter().chain(alerts).collect()
+    }
+
+    fn remember(&mut self, alerts: &[Alert]) {
+        for alert in alerts {
+            let past = PastAlert { at: self.charts.latest(), alert: alert.clone() };
+            // If the drive is full, it is at least in the list until Vitals ends.
+            let _ = self.alert_log.append(&past);
+            self.past_alerts.push(past);
+        }
+        self.new_alerts += alerts.len();
+        let extra = self.past_alerts.len().saturating_sub(alerts::KEEP);
+        self.past_alerts.drain(..extra);
     }
 
     /// Looks at the language models again. Also happens with every reading.
@@ -225,7 +260,65 @@ impl Session {
         });
     }
 
+    /// Shows the time around a past alert, with what it was about in its chart. Returns what was busy
+    /// then, if that is known.
+    pub fn look_at(&mut self, alert: &PastAlert) -> Option<Detail> {
+        self.charts.look_at(alert.at);
+        let chart = alert.alert.chart?;
+        match &alert.alert.key {
+            Some(key) => self.charts.show(chart, key),
+            None => self.charts.reset(chart),
+        }
+        let back = self.charts.back_of(alert.at, self.interval())?;
+        self.charts.explain(chart, back)
+    }
+
+    /// Why the list of past alerts is empty.
+    pub fn no_alerts(&self) -> &'static str {
+        if self.settings.alerts {
+            "No alerts so far. Set their limits in the settings."
+        } else {
+            "Alerts are off. Turn them on in the settings."
+        }
+    }
+
+    /// What alerted around a slot from the right edge of a chart.
+    pub fn alerts_at(&self, chart: Chart, back: usize) -> Vec<&str> {
+        // Their marks are wider than a slot, and pointing at one has to be enough.
+        let near = self.charts.slots() / 60;
+        let mut alerts: Vec<&str> = self
+            .alerts_in(chart)
+            .into_iter()
+            .filter(|a| a.0.abs_diff(back) <= near)
+            .map(|a| a.1)
+            .collect();
+        alerts.dedup();
+        alerts
+    }
+
+    /// The version that could be downloaded, if the user wants to know and there is a newer one.
+    pub fn newer_version(&self) -> Option<String> {
+        self.updates.newer().filter(|_| self.settings.updates)
+    }
+
+    /// What the switch for looking for new versions says about itself.
+    pub fn updates_note(&self) -> &'static str {
+        "Asks GitHub at the start and once a day. Sends nothing else."
+    }
+
     // ---- what there is to see ----
+
+    /// The alerts that belong to a chart and to the time it shows, as slots from the right edge.
+    pub fn alerts_in(&self, chart: Chart) -> Vec<(usize, &str)> {
+        let shown = self.charts.picked(chart).map(|m| m.key.as_str());
+        let fits = |a: &&PastAlert| {
+            a.alert.chart == Some(chart)
+                || chart == Chart::Temps && shown.is_some() && a.alert.key.as_deref() == shown
+        };
+        let place = |a: &'_ PastAlert| self.charts.back_of(a.at, self.interval());
+        let all = self.past_alerts.iter().filter(fits);
+        all.filter_map(|a| Some((place(a)?, a.alert.title.as_str()))).collect()
+    }
 
     /// LM Studio's processes, summed.
     pub fn lm_usage(&self) -> Proc {
@@ -276,15 +369,18 @@ impl Session {
         }
     }
 
-    /// All programs, in the chosen order.
+    /// All programs in the chosen order, or those the user looks for.
     pub fn sorted_procs(&self) -> Vec<&Proc> {
         let value = |p: &Proc| match self.settings.sort {
             Sort::Cpu => p.cpu as f64,
             Sort::Mem => p.mem as f64,
             Sort::Gpu => p.gpu as f64,
             Sort::Vram => p.vram as f64,
+            Sort::Io => p.io as f64,
         };
-        let mut procs: Vec<&Proc> = self.snap.procs.iter().collect();
+        let find = self.find.as_ref().map(|f| f.trim().to_lowercase()).unwrap_or_default();
+        let fits = |p: &&Proc| find.is_empty() || p.name.to_lowercase().contains(&find);
+        let mut procs: Vec<&Proc> = self.snap.procs.iter().filter(fits).collect();
         procs.sort_by(|a, b| value(b).total_cmp(&value(a)).then(b.mem.cmp(&a.mem)));
         procs
     }
@@ -365,6 +461,19 @@ mod tests {
             Ok(())
         }
     }
+    impl AlertLog for Nothing {
+        fn load(&self) -> Vec<PastAlert> {
+            Vec::new()
+        }
+        fn append(&self, _: &PastAlert) -> io::Result<()> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+    }
+    impl Releases for Nothing {
+        fn latest(&self) -> Option<String> {
+            None
+        }
+    }
     impl LocalTime for Nothing {
         fn clock(&self, _: f64, _: bool) -> String {
             "noon".into()
@@ -389,6 +498,8 @@ mod tests {
             settings_problem: None,
             store: Box::new(Saved(saves.clone())),
             history: Box::new(Nothing),
+            alerts: Box::new(Nothing),
+            releases: Arc::new(Nothing),
             time: Rc::new(Nothing),
             words,
         });
@@ -420,10 +531,50 @@ mod tests {
         assert_eq!(s.sorted_procs()[0].name, "lms");
         s.settings.sort = Sort::Mem;
         assert_eq!(s.sorted_procs()[0].name, "a");
+        s.find = Some(" LL ".into());
+        assert_eq!(
+            s.sorted_procs().iter().map(|p| &p.name[..]).collect::<Vec<_>>(),
+            ["llama-server"]
+        );
+        s.find = Some(String::new());
+        assert_eq!(s.sorted_procs().len(), 3, "nothing typed yet");
         assert_eq!(saves.get(), 0, "nothing changed yet");
         s.on_sample(Snapshot::default());
         s.on_sample(Snapshot::default());
         assert_eq!(saves.get(), 1, "saved once, with the next reading");
+    }
+
+    #[test]
+    fn past_alerts_are_kept_and_can_be_looked_at() {
+        let (mut s, _) = session();
+        let alert = |chart, key: Option<&str>| Alert {
+            title: "Hot".into(),
+            body: String::new(),
+            chart,
+            key: key.map(String::from),
+        };
+        let heat = Temp { name: "SSD".into(), celsius: 50.0, ..Default::default() };
+        s.on_sample(Snapshot { temps: vec![heat], ..Default::default() });
+        s.remember(&[alert(Some(Chart::Disk), Some("temp/SSD")), alert(Some(Chart::Cpu), None)]);
+        assert_eq!((s.past_alerts.len(), s.new_alerts), (2, 2), "even if it can't be saved");
+        s.on_sample(Snapshot::default());
+        assert_eq!(s.alerts_in(Chart::Disk), [(1, "Hot")], "at the reading that caused it");
+        assert_eq!(s.alerts_at(Chart::Disk, 0), ["Hot"], "close enough");
+        (0..5).for_each(|_| _ = s.on_sample(Snapshot::default()));
+        assert_eq!(s.alerts_at(Chart::Disk, 6), ["Hot"]);
+        assert!(s.alerts_at(Chart::Disk, 0).is_empty());
+        assert!(s.alerts_in(Chart::Net).is_empty());
+        s.charts.show(Chart::Temps, "temp/SSD");
+        assert_eq!(s.alerts_in(Chart::Temps).len(), 1, "wherever that number is shown");
+
+        let past = s.past_alerts[0].clone();
+        s.look_at(&past);
+        assert!(s.charts.zoomed() && s.charts.range != Range::Live);
+        assert_eq!(s.charts.picked(Chart::Disk).map(|m| m.key.as_str()), Some("temp/SSD"));
+        assert_eq!(s.alerts_in(Chart::Disk).len(), 1, "it is on screen");
+
+        s.remember(&vec![alert(None, None); 2 * alerts::KEEP]);
+        assert_eq!(s.past_alerts.len(), alerts::KEEP);
     }
 
     #[test]

@@ -60,6 +60,9 @@ env:
 # Cargo.toml, the last is the number of commits so far. So a commit has the same number on its branch
 # and on main, and the programs already know it when main takes them over.
 #
+# What a release says about itself is the first section of CHANGELOG.md. If that hasn't changed since the
+# last release, it lists the commits instead.
+#
 # Old releases stay. GitHub limits neither their number nor their size, only single files to 2 GiB.
 
 jobs:
@@ -299,6 +302,11 @@ jobs:
             true) gh release delete "$TAG" --yes ;;
           esac
           last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2> /dev/null) || last=""
-          git log --reverse --format='- %s' ${last:+"$last.."}HEAD > notes.md
+          first_section() { awk '/^## /{n++; next} n == 1' | sed '/./,$!d'; }
+          first_section < CHANGELOG.md > notes.md
+          if [ ! -s notes.md ] || { [ -n "$last" ] && git show "$last:CHANGELOG.md" 2> /dev/null \
+            | first_section | cmp -s - notes.md; }; then
+            git log --reverse --format='- %s' ${last:+"$last.."}HEAD > notes.md
+          fi
           gh release create "$TAG" vitals-windows-x64.zip vitals-linux-x64.tar.gz \
             --target "$GITHUB_SHA" --title "Vitals ${TAG#v}" --notes-file notes.md

@@ -6,10 +6,12 @@ mod ui;
 
 use gpui::*;
 use std::sync::Arc;
+use vitals_adapters::files::alerts::AlertFile;
 use vitals_adapters::files::history::HistoryFiles;
 use vitals_adapters::files::recorder::Recorder;
 use vitals_adapters::files::requests::RequestFile;
 use vitals_adapters::files::settings::SettingsFile;
+use vitals_adapters::releases::GitHub;
 use vitals_adapters::{lm_studio, os};
 use vitals_core::sampler::{self, Control};
 use vitals_core::session::{Parts, Session};
@@ -45,6 +47,7 @@ fn main() {
     let recorder = Recorder::new(dir.clone());
     let requests = RequestFile::new(dir.clone(), recorder.clone());
     let models = Arc::new(lm_studio::start(control.token_stats.clone(), requests));
+    let alerts = Box::new(AlertFile::new(dir.clone(), recorder.clone()));
     let history = Box::new(HistoryFiles::new(dir.join("history"), recorder));
     let samples = sampler::start(&control, os::monitor);
     let start_hidden = std::env::args().any(|a| a == "--tray");
@@ -62,6 +65,8 @@ fn main() {
                 settings_problem,
                 store,
                 history,
+                alerts,
+                releases: Arc::new(GitHub),
                 time,
                 words,
             }),

@@ -21,6 +21,8 @@ pub struct Plot {
     pub mark: Option<usize>,
     /// The time the mouse is being dragged across, in the same way.
     pub selected: Option<(usize, usize)>,
+    /// Where something alerted, and the colour for that.
+    pub alerts: (Vec<usize>, Color),
     /// Fills with blocks of this colour, which depends on the height from 0 to 1.
     pub solid: Option<fn(f32) -> Color>,
 }
@@ -164,6 +166,10 @@ impl Widget for Plot {
                 cell.set_bg(faint());
             }
         }
+        // Small triangles that hang from the top edge.
+        for back in self.alerts.0 {
+            buf[(area.x + column(back) as u16, area.y)].set_char('▼').set_fg(self.alerts.1);
+        }
     }
 }
 
@@ -212,7 +218,16 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let line = Line { values: values.into(), peaks: peaks.into() };
         let lines = vec![(line, Color::Blue, Color::Red)];
-        Plot { lines, slots, max: 100.0, mark: None, selected: None, solid }.render(area, &mut buf);
+        Plot {
+            lines,
+            slots,
+            max: 100.0,
+            mark: None,
+            selected: None,
+            alerts: (vec![], Color::Reset),
+            solid,
+        }
+        .render(area, &mut buf);
         (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect()
     }
 

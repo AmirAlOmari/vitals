@@ -17,11 +17,13 @@ use ratatui::crossterm::execute;
 use std::io::{self, IsTerminal, Write, stdout};
 use std::sync::Arc;
 use std::time::Duration;
+use vitals_adapters::files::alerts::AlertFile;
 use vitals_adapters::files::history::HistoryFiles;
 use vitals_adapters::files::recorder::Recorder;
 use vitals_adapters::files::requests::RequestFile;
 use vitals_adapters::files::settings::SettingsFile;
-use vitals_adapters::{lm_studio, os};
+use vitals_adapters::releases::GitHub;
+use vitals_adapters::{export, lm_studio, os};
 use vitals_core::model::Snapshot;
 use vitals_core::sampler::{self, Control};
 use vitals_core::session::{Parts, Session};
@@ -41,9 +43,11 @@ fn main() -> io::Result<()> {
             println!("{}", vitals_adapters::dump());
             return Ok(());
         }
+        Some("--export") => return export_history(),
         Some(_) => {
             println!("Vitals in the terminal. Press ? inside for the keys.\n");
             println!("  --dump       Print one reading as text");
+            println!("  --export 24h Print the history as CSV: 1h, 24h, 7d, 30d or 1y");
             println!("  --version    Print the version");
             return Ok(());
         }
@@ -60,6 +64,7 @@ fn main() -> io::Result<()> {
     let control = Control::new(&settings);
     let requests = RequestFile::new(dir.clone(), recorder.clone());
     let models = Arc::new(lm_studio::start(control.token_stats.clone(), requests));
+    let alerts = Box::new(AlertFile::new(dir.clone(), recorder.clone()));
     let history = Box::new(HistoryFiles::new(dir.join("history"), recorder));
     let samples = sampler::start(&control, os::monitor);
     let os = os::os();
@@ -71,6 +76,8 @@ fn main() -> io::Result<()> {
         settings_problem,
         store,
         history,
+        alerts,
+        releases: Arc::new(GitHub),
         time,
         words,
     });
@@ -89,6 +96,29 @@ fn main() -> io::Result<()> {
     ratatui::restore();
     app.session.finish();
     result
+}
+
+/// Prints the history of the length given on the command line.
+fn export_history() -> io::Result<()> {
+    let wanted = std::env::args().nth(2).unwrap_or_default();
+    let Some(&(_, grain, seconds)) = export::RANGES.iter().find(|r| r.0 == wanted) else {
+        eprintln!("Say how much: --export 1h, 24h, 7d, 30d or 1y.");
+        std::process::exit(2);
+    };
+    let dir = vitals_adapters::data_dir();
+    let log = HistoryFiles::new(dir.join("history"), Recorder::new(dir));
+    let to = vitals_core::now() as u32 + 1;
+    let mut out = io::BufWriter::new(stdout().lock());
+    let written = export::csv(&log, grain, to.saturating_sub(seconds), to, &mut out)
+        .and_then(|n| out.flush().map(|()| n));
+    match written {
+        Ok(0) => eprintln!("There is no history for that time yet."),
+        Ok(_) => {}
+        // Whoever reads this has seen enough, like `head`.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// Draws only when there is something new, which keeps slow connections quiet.

@@ -8,6 +8,8 @@ pub enum Sort {
     Mem,
     Gpu,
     Vram,
+    /// Bytes read and written.
+    Io,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -29,6 +31,8 @@ pub struct Settings {
     pub tray_hint_shown: bool,
     /// Whether the terminal version draws with a Nerd Font. Depends on the system unless chosen.
     pub icons: Option<bool>,
+    /// Whether to ask GitHub for new versions.
+    pub updates: bool,
 }
 
 impl Settings {
@@ -59,6 +63,7 @@ impl Settings {
             close_to_tray: pick!(close_to_tray),
             tray_hint_shown: pick!(tray_hint_shown),
             icons: pick!(icons),
+            updates: pick!(updates),
         }
     }
 }
@@ -79,6 +84,7 @@ impl Default for Settings {
             close_to_tray: true,
             tray_hint_shown: false,
             icons: None,
+            updates: false,
         }
     }
 }
