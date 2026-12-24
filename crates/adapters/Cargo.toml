@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 vitals-core.workspace = true
 async-channel.workspace = true
@@ -16,6 +19,8 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Gdi",
@@ -32,6 +37,7 @@ windows = { workspace = true, features = [
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
   "Win32_System_Performance",
+  "Win32_System_Power",
   "Win32_System_Memory",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",

@@ -145,7 +145,7 @@ impl System {
     }
 
     fn disks(&mut self, s: &mut Snapshot, dt: f64) {
-        if self.tick % SLOW_TICKS == 0 {
+        if self.tick.is_multiple_of(SLOW_TICKS) {
             self.disk_names = real_disks(Path::new("/sys/block"));
         }
         let Some(text) = self.files.read(format_args!("/proc/diskstats")) else { return };
@@ -178,7 +178,7 @@ impl System {
     }
 
     fn network(&mut self, s: &mut Snapshot, dt: f64) {
-        if self.tick % SLOW_TICKS == 0 {
+        if self.tick.is_multiple_of(SLOW_TICKS) {
             self.adapters = real_adapters(Path::new("/sys/class/net"));
         }
         let Some(text) = self.files.read(format_args!("/proc/net/dev")) else { return };
@@ -231,7 +231,7 @@ impl System {
             // in the other two, and that is most of them. CPU time only shows in steps of 10 ms, so
             // each still gets a full look every eighth time.
             let active = now.ticks != known.ticks || now.faults != known.faults;
-            if last_io.is_none() || active || (self.tick + pid as u64) % 8 == 0 {
+            if last_io.is_none() || active || (self.tick + pid as u64).is_multiple_of(8) {
                 known.private = self.private_memory(pid, now.kernel);
                 if !known.io_denied && !now.kernel {
                     match self.transferred(pid) {
@@ -342,7 +342,7 @@ impl SystemProbe for System {
         }
         self.disks(s, dt);
         self.network(s, dt);
-        if self.tick % SLOW_TICKS == 0 {
+        if self.tick.is_multiple_of(SLOW_TICKS) {
             let mounts = self.files.read(format_args!("/proc/self/mountinfo")).unwrap_or_default();
             self.volumes = mounted(mounts).iter().filter_map(|m| space(m)).collect();
         }

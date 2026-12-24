@@ -35,7 +35,7 @@ impl RequestLog for RequestFile {
             text.lines().filter_map(|l| from_json(&serde_json::from_str(l).ok()?)).collect();
         out.drain(..out.len().saturating_sub(KEEP));
         if text.lines().count() > 2 * KEEP && self.recorder.is_us() {
-            let short: String = out.iter().map(|r| to_line(r)).collect();
+            let short: String = out.iter().map(to_line).collect();
             let temp = self.dir.join("requests.jsonl.new");
             if std::fs::write(&temp, short).is_ok() {
                 let _ = std::fs::rename(temp, self.file());

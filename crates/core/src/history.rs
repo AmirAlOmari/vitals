@@ -316,7 +316,7 @@ impl Store {
         let ranges = ranges.iter().map(|r| Rolling::new(r.0, r.1)).collect();
         let reader = log.reader();
         let (send, loading) = channel();
-        std::thread::spawn(move || send.send(load(&*reader, now, ranges)));
+        std::thread::spawn(move || _ = send.send(load(&*reader, now, ranges)));
         Self {
             log,
             now,

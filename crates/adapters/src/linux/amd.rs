@@ -112,7 +112,7 @@ fn short(full: &str) -> &str {
     first.trim_end_matches(" Graphics").trim_end_matches(" Series")
 }
 
-/// From lines like `744C,	C8,	AMD Radeon RX 7900 XTX`.
+/// From lines like `744C, C8, AMD Radeon RX 7900 XTX`, with tabs after the commas.
 fn marketing_name(list: &str, chip: &str, revision: &str) -> Option<String> {
     list.lines().find_map(|l| {
         let mut f = l.splitn(3, ',').map(str::trim);
@@ -343,10 +343,10 @@ impl Connection {
                 "drm-resident-gtt" => borrowed[0] = bytes,
                 "drm-memory-gtt" => borrowed[1] = bytes,
                 _ => {
-                    if let (Some(engine), Some(ns)) = (key.strip_prefix("drm-engine-"), n) {
-                        if !engine.starts_with("capacity-") {
-                            c.engines.insert(engine.into(), ns);
-                        }
+                    if let (Some(engine), Some(ns)) = (key.strip_prefix("drm-engine-"), n)
+                        && !engine.starts_with("capacity-")
+                    {
+                        c.engines.insert(engine.into(), ns);
                     }
                 }
             }

@@ -30,7 +30,7 @@ impl Monitor {
     pub fn sample(&mut self) -> Snapshot {
         let start = Instant::now();
         let mut s = Snapshot::default();
-        if self.tick % self.gpu_use.every() == 0 {
+        if self.tick.is_multiple_of(self.gpu_use.every()) {
             self.gpu_use.read(&mut self.uses);
         }
         self.system.read(&mut s, &self.uses);

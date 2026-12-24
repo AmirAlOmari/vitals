@@ -61,7 +61,7 @@ impl Helper {
 
 impl ExtraSensors for Helper {
     fn state(&self) -> Extra {
-        self.0.lock().unwrap().clone()
+        *self.0.lock().unwrap()
     }
 
     fn set(&self, on: bool) {

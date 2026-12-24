@@ -15,6 +15,10 @@ vitals-adapters = { path = "crates/adapters" }
 async-channel = "2"
 windows = "0.62"
 
+# Checked together with the tests on GitHub, and by `cargo clippy`.
+[workspace.lints.clippy]
+all = "deny"
+
 [profile.dev.package."*"]
 opt-level = 2
 

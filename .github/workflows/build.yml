@@ -198,7 +198,7 @@ jobs:
       - name: Install Rust
         run: |
           if ! rustc --version | grep -F "rustc $RUST "; then
-            rustup toolchain install "$RUST" --profile minimal
+            rustup toolchain install "$RUST" --profile minimal --component clippy
             rustup default "$RUST"
           fi
 
@@ -212,6 +212,10 @@ jobs:
 
       - name: Test
         if: matrix.job == 'test'
+        env:
+          # Compiles Vitals itself with the linter, which `cargo clippy` would do a second time and
+          # with other results for all dependencies.
+          RUSTC_WORKSPACE_WRAPPER: clippy-driver
         run: cargo test --workspace --locked
 
       - name: Build

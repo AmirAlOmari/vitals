@@ -104,10 +104,10 @@ impl System {
             let v = v.clamp(0.0, 100.0) as f32;
             if name == "_Total" {
                 s.cpu = v;
-            } else if let Some((a, b)) = name.split_once(',') {
-                if let (Ok(a), Ok(b)) = (a.parse(), b.parse()) {
-                    cores.push(((a, b), v));
-                }
+            } else if let Some((a, b)) = name.split_once(',')
+                && let (Ok(a), Ok(b)) = (a.parse(), b.parse())
+            {
+                cores.push(((a, b), v));
             }
         });
         cores.sort_by_key(|c| c.0);
@@ -245,7 +245,7 @@ impl SystemProbe for System {
         self.cpu_and_disk(s);
         memory(s);
         self.network(s, dt);
-        if self.tick % 15 == 0 {
+        if self.tick.is_multiple_of(15) {
             self.volumes = volumes();
         }
         s.volumes = self.volumes.clone();
@@ -294,11 +294,11 @@ impl GpuUseProbe for ProcessGpu {
             }
         });
         q.each(self.engine, |n, v| {
-            if v > 0.05 {
-                if let Some(p) = pid(n) {
-                    let e = out.entry(p).or_default();
-                    e.util = e.util.max(v.min(100.0) as f32);
-                }
+            if v > 0.05
+                && let Some(p) = pid(n)
+            {
+                let e = out.entry(p).or_default();
+                e.util = e.util.max(v.min(100.0) as f32);
             }
         });
     }

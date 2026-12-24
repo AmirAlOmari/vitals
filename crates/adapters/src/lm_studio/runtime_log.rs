@@ -126,7 +126,7 @@ mod tests {
         assert!((r.tps - 15.46).abs() < 0.01 && (r.prompt_tps - 3204.03).abs() < 0.1);
         assert_eq!(s.context_used["m"], 19586);
         assert_eq!(r.length, 19466);
-        assert_eq!(done, [r.clone()]);
+        assert_eq!(done, std::slice::from_ref(r));
         on_line(&mut s, "m", lines[4]);
         assert_eq!(s.total_tokens, 120, "a finished request stays as it is");
         assert_eq!((s.total_requests, s.total_tokens), (1, 120));

@@ -21,7 +21,7 @@ impl TemperatureProbe for DriveTemps {
     fn read(&mut self, out: &mut Vec<Temp>) {
         // PERF: a pure version would ask every time. But each question interrupts the drive, whose
         // temperature changes slowly, so in between the last answers are repeated.
-        if self.round % EVERY == 0 {
+        if self.round.is_multiple_of(EVERY) {
             // The numbers can have gaps after a drive was removed.
             self.last = (0..16).filter_map(temp_of).collect();
         }

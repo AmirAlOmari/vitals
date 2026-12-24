@@ -160,7 +160,7 @@ fn intel_limit(register: u64) -> Option<f32> {
 
 fn intel_celsius(register: u64, limit: f32) -> Option<f32> {
     let valid = register & 0x8000_0000 != 0;
-    valid.then(|| limit - (register >> 16 & 0x7f) as f32)
+    valid.then_some(limit - (register >> 16 & 0x7f) as f32)
 }
 
 #[cfg(test)]
