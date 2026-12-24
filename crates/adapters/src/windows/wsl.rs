@@ -1,13 +1,13 @@
 //! What is using memory inside WSL. Windows only sees one process for all of it.
 //!
 //! Asking takes a command inside each running distribution, which also keeps WSL from going to
-//! sleep, so this only runs while the breakdown is on screen.
+//! sleep, so this only runs while someone looks at the breakdown.
 
 use super::process::quiet;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 use vitals_core::model::{LinuxGuests, LinuxProc};
 use vitals_core::ports::{GuestReading, GuestWatch, Guests};
@@ -20,50 +20,86 @@ impl Guests for Wsl {
     }
 
     fn watch(&self, cores: usize) -> Box<dyn GuestWatch> {
-        Box::new(Watch::start(cores))
+        let mut ticks = Ticks::new();
+        Box::new(Watch::start(move |dt| read(&mut ticks, dt, cores)))
     }
 }
 
-/// Keeps reading until dropped.
+/// Reads until dropped, but pauses while nobody asks for the result. A hidden window isn't drawn, and
+/// neither is a list behind another tab, so that covers every way of looking away.
 struct Watch {
-    state: Arc<Mutex<GuestReading>>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<Mutex<Shared>>,
+    thread: Thread,
+}
+
+struct Shared {
+    latest: GuestReading,
+    /// When someone last wanted to see it.
+    asked: Instant,
+    stop: bool,
 }
 
 impl GuestWatch for Watch {
     fn latest(&self) -> GuestReading {
-        self.state.lock().unwrap().clone()
+        let mut s = self.shared.lock().unwrap();
+        if s.asked.elapsed() > LOOKED_AWAY {
+            // The old one will do for the moment until the next.
+            self.thread.unpark();
+        }
+        s.asked = Instant::now();
+        s.latest.clone()
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.lock().unwrap().stop = true;
+        self.thread.unpark();
     }
 }
 
 const EVERY: Duration = Duration::from_secs(4);
+/// Longer than the longest time between two pictures.
+const LOOKED_AWAY: Duration = Duration::from_secs(5);
 
 impl Watch {
-    fn start(cores: usize) -> Self {
-        let watch = Self { state: Arc::default(), stop: Arc::default() };
-        let (state, stop) = (watch.state.clone(), watch.stop.clone());
-        std::thread::spawn(move || {
-            let mut ticks = HashMap::new();
-            let mut last = None;
-            while !stop.load(Ordering::Relaxed) {
-                let started = Instant::now();
-                let dt = last.replace(started).map(|l| started.duration_since(l).as_secs_f32());
-                let result = read(&mut ticks, dt, cores);
-                *state.lock().unwrap() = Some(result);
-                // The second reading comes sooner, because it adds the CPU column.
-                let wait = if dt.is_none() { EVERY / 4 } else { EVERY };
-                while started.elapsed() < wait && !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(100));
+    /// `read` gets the seconds since its last call, or `None` for the first one and after a pause.
+    fn start(
+        mut read: impl FnMut(Option<f32>) -> Result<LinuxGuests, String> + Send + 'static,
+    ) -> Self {
+        let first = Shared { latest: None, asked: Instant::now(), stop: false };
+        let shared = Arc::new(Mutex::new(first));
+        let s = shared.clone();
+        let handle = std::thread::spawn(move || {
+            let mut last: Option<Instant> = None;
+            let mut next = Instant::now();
+            loop {
+                {
+                    let s = s.lock().unwrap();
+                    if s.stop {
+                        return;
+                    }
+                    if s.asked.elapsed() > LOOKED_AWAY {
+                        drop(s);
+                        last = None;
+                        next = Instant::now();
+                        std::thread::park();
+                        continue;
+                    }
                 }
+                let now = Instant::now();
+                if now < next {
+                    std::thread::park_timeout(next - now);
+                    continue;
+                }
+                let dt = last.replace(now).map(|l| now.duration_since(l).as_secs_f32());
+                let result = read(dt);
+                s.lock().unwrap().latest = Some(result);
+                // The second reading comes sooner, because it adds the CPU column.
+                next = now + if dt.is_none() { EVERY / 4 } else { EVERY };
             }
         });
-        watch
+        Self { shared, thread: handle.thread().clone() }
     }
 }
 
@@ -92,7 +128,7 @@ fn read(ticks: &mut Ticks, dt: Option<f32>, cores: usize) -> Result<LinuxGuests,
     if out.total == 0 {
         return Err(error.unwrap_or("WSL sent an unexpected answer.".into()));
     }
-    out.procs.sort_by(|a, b| b.mem.cmp(&a.mem));
+    out.procs.sort_by_key(|p| std::cmp::Reverse(p.mem));
     Ok(out)
 }
 
@@ -198,6 +234,38 @@ mod tests {
         Name:\tsh\nPid:\t8\nRssAnon:\t      30 kB\nName:\tsh\nPid:\t9\nRssAnon:\t      20 kB\n";
 
     #[test]
+    fn pauses_while_nobody_looks() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        let watch = Watch::start(move |dt| {
+            c.lock().unwrap().push(dt.is_some());
+            Err(String::new())
+        });
+        let look_until = |n: usize| {
+            for _ in 0..100 {
+                watch.latest();
+                if calls.lock().unwrap().len() >= n {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no reading");
+        };
+        // As if it hadn't been drawn for a while.
+        let look_away = || {
+            let ago = Instant::now() - LOOKED_AWAY * 2;
+            watch.shared.lock().unwrap().asked = ago;
+            watch.thread.unpark();
+        };
+        look_until(1);
+        look_away();
+        std::thread::sleep(EVERY / 2);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        look_until(3);
+        assert_eq!(*calls.lock().unwrap(), [false, false, true]);
+    }
+
+    #[test]
     fn splits_memory_and_groups_programs() {
         let mut out = LinuxGuests::default();
         let mut now = Ticks::new();
@@ -205,7 +273,7 @@ mod tests {
         parse("X", TEXT, &before, &mut now, Some(2.0), 4, &mut out);
         assert_eq!((out.total, out.programs, out.cache), (1000 << 10, 300 << 10, 400 << 10));
         assert_eq!(now[&("X".to_string(), 7)], 200);
-        out.procs.sort_by(|a, b| b.mem.cmp(&a.mem));
+        out.procs.sort_by_key(|p| std::cmp::Reverse(p.mem));
         assert_eq!(out.procs.len(), 2);
         let (a, sh) = (&out.procs[0], &out.procs[1]);
         // 100 ticks in 2 seconds is half of one core, so an eighth of four.
