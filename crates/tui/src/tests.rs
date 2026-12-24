@@ -44,10 +44,7 @@ impl HistoryLog for Fake {
     }
 }
 impl SettingsStore for Fake {
-    fn load(&self) -> Settings {
-        Settings::default()
-    }
-    fn save(&self, _: &Settings) -> io::Result<()> {
+    fn save(&self, _: &Settings, _: &Settings) -> io::Result<()> {
         Ok(())
     }
 }
@@ -114,7 +111,7 @@ fn models() -> lm::State {
         instances: instances.iter().map(|s| s.to_string()).collect(),
     };
     let request = |i: u64| Request {
-        model: if i % 3 == 0 { "small" } else { "large" }.into(),
+        model: if i.is_multiple_of(3) { "small" } else { "large" }.into(),
         at: 1.0,
         length: 200 << (i % 9),
         prompt_tokens: 200,
@@ -198,6 +195,7 @@ fn app() -> (App, Arc<Models>) {
         control: Control::new(&settings),
         models: models.clone(),
         settings,
+        settings_problem: None,
         store: Box::new(Fake),
         history: Box::new(Fake),
         time: Rc::new(Fake),
@@ -210,7 +208,7 @@ fn app() -> (App, Arc<Models>) {
         cpu_temp: Some(Box::new(Fake)),
         words,
     };
-    let mut app = App::new(session, os, Box::new(|| false));
+    let mut app = App::new(session, os);
     (0..130).for_each(|i| app.on_sample(snapshot(i)));
     (app, models)
 }
@@ -247,7 +245,7 @@ fn draws_at_any_size() {
                 app.open(tab);
                 screen(&mut app, w, h);
             }
-            for overlay in [Overlay::Keys, Overlay::Settings { row: 99, kept: h % 2 == 0 }] {
+            for overlay in [Overlay::Keys, Overlay::Settings { row: 99 }] {
                 app.overlay = Some(overlay);
                 screen(&mut app, w, h);
             }
@@ -474,7 +472,6 @@ fn loads_and_unloads_models() {
 fn changes_settings() {
     let (mut app, _) = app();
     press(&mut app, KeyCode::Char('s'));
-    assert!(screen(&mut app, 80, 24).contains("Not saved"));
     press(&mut app, KeyCode::Right);
     assert_eq!(app.session.interval(), 2000);
     press(&mut app, KeyCode::Down);

@@ -10,15 +10,13 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 use vitals_core::alerts::RULES;
-use vitals_core::insight::Tone;
 use vitals_core::ports::Extra;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Overlay {
-    /// With the selected row, and whether changes are kept.
+    /// With the selected row.
     Settings {
         row: usize,
-        kept: bool,
     },
     Keys,
 }
@@ -69,7 +67,7 @@ impl App {
     }
 
     pub fn overlay_key(&mut self, key: KeyCode) {
-        let Some(Overlay::Settings { row, kept }) = self.overlay else {
+        let Some(Overlay::Settings { row }) = self.overlay else {
             self.overlay = None;
             return;
         };
@@ -96,7 +94,7 @@ impl App {
             }
             _ => row,
         };
-        self.overlay = Some(Overlay::Settings { row: next, kept });
+        self.overlay = Some(Overlay::Settings { row: next });
     }
 
     fn toggle(&mut self, what: Setting) {
@@ -145,11 +143,11 @@ impl App {
                     f.render_widget(line, Rect { y: inner.y + y, height: 1, ..inner });
                 }
             }
-            Some(Overlay::Settings { row, kept }) => self.draw_settings(f, area, row, kept),
+            Some(Overlay::Settings { row }) => self.draw_settings(f, area, row),
         }
     }
 
-    fn draw_settings(&self, f: &mut Frame, area: Rect, row: usize, kept: bool) {
+    fn draw_settings(&self, f: &mut Frame, area: Rect, row: usize) {
         let all = self.settings();
         let row = row.min(all.len() - 1);
         const NOTE: u16 = 4;
@@ -165,13 +163,7 @@ impl App {
         }
         let used = (visible.min(all.len()) as u16 + 1).min(inner.height);
         let note = Rect { y: inner.y + used, height: inner.height - used, ..inner };
-        if kept {
-            return say(f, note, self.setting_note(all[row]));
-        }
-        let text =
-            "Vitals also runs elsewhere, whose settings count. Changes here last until you quit.";
-        f.render_widget(Line::styled("Not saved", tone(Tone::Warn)), note);
-        say(f, Rect { y: note.y + 1, height: note.height.saturating_sub(1), ..note }, text);
+        say(f, note, self.setting_note(all[row]));
     }
 
     fn setting(&self, what: Setting) -> (String, String) {

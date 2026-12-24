@@ -31,6 +31,38 @@ pub struct Settings {
     pub icons: Option<bool>,
 }
 
+impl Settings {
+    /// What to save when another running Vitals may have saved as well: what changed here since
+    /// `was`, and everything else as in `theirs`.
+    pub fn onto(&self, was: &Self, theirs: &Self) -> Self {
+        fn pick<T: Copy + PartialEq>(mine: T, was: T, theirs: T) -> T {
+            if mine == was { theirs } else { mine }
+        }
+        macro_rules! pick {
+            ($field:ident) => {
+                pick(self.$field, was.$field, theirs.$field)
+            };
+        }
+        let limit = |i: usize| pick(self.limits.0[i], was.limits.0[i], theirs.limits.0[i]);
+        // Every field by name, so that a new one can't be forgotten.
+        Self {
+            window: pick!(window),
+            maximized: pick!(maximized),
+            compact: pick!(compact),
+            strip_at: pick!(strip_at),
+            interval_ms: pick!(interval_ms),
+            sort: pick!(sort),
+            pinned: pick!(pinned),
+            token_stats: pick!(token_stats),
+            alerts: pick!(alerts),
+            limits: Limits(std::array::from_fn(limit)),
+            close_to_tray: pick!(close_to_tray),
+            tray_hint_shown: pick!(tray_hint_shown),
+            icons: pick!(icons),
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {

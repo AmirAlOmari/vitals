@@ -23,10 +23,8 @@ use vitals_adapters::files::requests::RequestFile;
 use vitals_adapters::files::settings::SettingsFile;
 use vitals_adapters::{lm_studio, os};
 use vitals_core::model::Snapshot;
-use vitals_core::ports::SettingsStore;
 use vitals_core::sampler::{self, Control};
 use vitals_core::session::{Parts, Session};
-use vitals_core::settings::Settings;
 
 fn main() -> io::Result<()> {
     // First of all, so that nothing else of Vitals ever runs with admin rights.
@@ -56,18 +54,27 @@ fn main() -> io::Result<()> {
     }
     let dir = vitals_adapters::data_dir();
     let recorder = Recorder::new(dir.clone());
-    let store = Box::new(SharedSettings(SettingsFile(dir.clone()), recorder.clone()));
-    let settings = store.load();
+    let store = Box::new(SettingsFile(dir.clone()));
+    let (settings, settings_problem) = store.load();
     style::set_rich(settings.icons);
     let control = Control::new(&settings);
     let requests = RequestFile::new(dir.clone(), recorder.clone());
     let models = Arc::new(lm_studio::start(control.token_stats.clone(), requests));
-    let history = Box::new(HistoryFiles::new(dir.join("history"), recorder.clone()));
+    let history = Box::new(HistoryFiles::new(dir.join("history"), recorder));
     let samples = sampler::start(&control, os::monitor);
     let os = os::os();
     let (time, words) = (os.time.clone(), os.words);
-    let session = Session::new(Parts { control, models, settings, store, history, time, words });
-    let mut app = App::new(session, os, Box::new(move || recorder.is_us()));
+    let session = Session::new(Parts {
+        control,
+        models,
+        settings,
+        settings_problem,
+        store,
+        history,
+        time,
+        words,
+    });
+    let mut app = App::new(session, os);
 
     let terminal = ratatui::init();
     // Before Ratatui's own hook, which only knows about its own changes to the terminal.
@@ -113,30 +120,4 @@ fn run(
         changed |= app.on_wake();
     }
     Ok(())
-}
-
-/// Shares the settings file with the window. While that one runs, its settings count and nothing is
-/// written here. Otherwise only what can be changed in the terminal is.
-struct SharedSettings(SettingsFile, Recorder);
-
-impl SettingsStore for SharedSettings {
-    fn load(&self) -> Settings {
-        self.0.load()
-    }
-
-    fn save(&self, s: &Settings) -> io::Result<()> {
-        if !self.1.is_us() {
-            return Err(io::ErrorKind::ResourceBusy.into());
-        }
-        let theirs = self.0.load();
-        self.0.save(&Settings {
-            interval_ms: s.interval_ms,
-            sort: s.sort,
-            token_stats: s.token_stats,
-            alerts: s.alerts,
-            limits: s.limits,
-            icons: s.icons,
-            ..theirs
-        })
-    }
 }

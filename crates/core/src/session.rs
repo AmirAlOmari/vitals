@@ -40,6 +40,8 @@ pub struct Session {
     saved: Settings,
     store: Box<dyn SettingsStore>,
     watcher: Watcher,
+    /// To be told with the next reading.
+    settings_problem: Option<String>,
     last_sample: Instant,
     started: Instant,
 }
@@ -49,6 +51,8 @@ pub struct Parts {
     pub control: Arc<Control>,
     pub models: Arc<dyn ModelServer>,
     pub settings: Settings,
+    /// Why some of them aren't the user's own, if so.
+    pub settings_problem: Option<String>,
     pub store: Box<dyn SettingsStore>,
     pub history: Box<dyn HistoryLog>,
     pub time: Rc<dyn LocalTime>,
@@ -71,6 +75,7 @@ impl Session {
             settings: p.settings,
             store: p.store,
             watcher: Watcher::default(),
+            settings_problem: p.settings_problem,
             last_sample: Instant::now(),
             started: Instant::now(),
         }
@@ -92,7 +97,9 @@ impl Session {
         let usage = self.snap.procs.iter().any(is_lm_studio).then(|| self.lm_usage());
         self.charts.push(&self.snap, &self.lm, usage.as_ref());
         self.save_settings();
-        self.alerts()
+        let problem = self.settings_problem.take();
+        let problem = problem.map(|body| Alert { title: "Settings were reset".into(), body });
+        problem.into_iter().chain(self.alerts()).collect()
     }
 
     /// Looks at the language models again. Also happens with every reading.
@@ -128,7 +135,7 @@ impl Session {
     }
 
     pub fn save_settings(&mut self) {
-        if self.settings != self.saved && self.store.save(&self.settings).is_ok() {
+        if self.settings != self.saved && self.store.save(&self.settings, &self.saved).is_ok() {
             self.saved = self.settings.clone();
         }
     }
@@ -353,10 +360,7 @@ mod tests {
     }
     struct Saved(Rc<std::cell::Cell<u32>>);
     impl SettingsStore for Saved {
-        fn load(&self) -> Settings {
-            Settings::default()
-        }
-        fn save(&self, _: &Settings) -> io::Result<()> {
+        fn save(&self, _: &Settings, _: &Settings) -> io::Result<()> {
             self.0.set(self.0.get() + 1);
             Ok(())
         }
@@ -382,6 +386,7 @@ mod tests {
             control: Control::new(&settings),
             models: Arc::new(Models::default()),
             settings,
+            settings_problem: None,
             store: Box::new(Saved(saves.clone())),
             history: Box::new(Nothing),
             time: Rc::new(Nothing),

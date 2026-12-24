@@ -45,9 +45,9 @@ pub trait TemperatureProbe {
 }
 
 pub trait SettingsStore {
-    /// Never fails: anything missing or damaged gives the default.
-    fn load(&self) -> Settings;
-    fn save(&self, s: &Settings) -> io::Result<()>;
+    /// Saves what differs from `was`, which this copy of Vitals loaded or saved last. The rest may
+    /// have been changed by another copy, and stays.
+    fn save(&self, s: &Settings, was: &Settings) -> io::Result<()>;
 }
 
 /// The saved records of both kinds.
@@ -109,7 +109,7 @@ pub trait ModelServer: Send + Sync {
 pub trait Guests {
     /// Whether this process stands for all of them.
     fn is_host_process(&self, name: &str) -> bool;
-    /// Reads repeatedly until the result is dropped.
+    /// Reads repeatedly until the result is dropped, as long as someone keeps asking for the latest.
     fn watch(&self, cores: usize) -> Box<dyn GuestWatch>;
 }
 

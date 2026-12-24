@@ -64,8 +64,6 @@ const ALERT_TIME: Duration = Duration::from_secs(30);
 pub struct App {
     pub session: Session,
     pub os: Os,
-    /// Whether changed settings are kept, which they aren't while the window runs as well.
-    keeps_settings: Box<dyn Fn() -> bool>,
     /// The list that the keys act on, and the one last shown for each half of the screen.
     pub tab: Tab,
     pub system_tab: Tab,
@@ -100,11 +98,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(session: Session, os: Os, keeps_settings: Box<dyn Fn() -> bool>) -> Self {
+    pub fn new(session: Session, os: Os) -> Self {
         Self {
             session,
             os,
-            keeps_settings,
             tab: Tab::Processes,
             system_tab: Tab::Processes,
             lm_tab: Tab::Requests,
@@ -214,7 +211,7 @@ impl App {
             'e' => self.next_chart(),
             'n' => self.session.charts.next(self.chart, true),
             'b' => self.session.charts.next(self.chart, false),
-            's' => self.overlay = Some(Overlay::Settings { row: 0, kept: (self.keeps_settings)() }),
+            's' => self.overlay = Some(Overlay::Settings { row: 0 }),
             '?' => self.overlay = Some(Overlay::Keys),
             _ => {}
         }
