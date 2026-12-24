@@ -151,35 +151,64 @@ fn proxy(bus: &Connection) -> zbus::Result<Proxy<'static>> {
     Proxy::new(bus, NOTIFICATIONS, "/org/freedesktop/Notifications", NOTIFICATIONS)
 }
 
-/// Shows notifications as they come. Clicking one opens the window.
-fn notify_loop(inbox: mpsc::Receiver<(String, String)>, send: async_channel::Sender<TrayCommand>) {
-    // Connects with the first notification, so without alerts there is no cost.
-    let Ok(first) = inbox.recv() else { return };
-    let Ok(service) = Connection::session().and_then(|bus| proxy(&bus)) else { return };
-    let shown: Arc<Mutex<Vec<u32>>> = Arc::default();
-    if let Ok(clicks) = service.receive_signal("ActionInvoked") {
-        let shown = shown.clone();
-        let _ = std::thread::Builder::new().name("notify-clicks".into()).spawn(move || {
-            for click in clicks {
-                let Ok((id, _)) = click.body().deserialize::<(u32, String)>() else { continue };
-                // The signal arrives for every program's notifications.
-                if shown.lock().unwrap().contains(&id) {
-                    let _ = send.try_send(TrayCommand::Show);
+/// A connection to whatever shows notifications.
+struct Notifier {
+    service: Proxy<'static>,
+    /// The numbers of the latest notifications, for telling clicks on ours from others.
+    shown: Arc<Mutex<Vec<u32>>>,
+}
+
+impl Notifier {
+    fn connect(send: &async_channel::Sender<TrayCommand>) -> zbus::Result<Self> {
+        let service = proxy(&Connection::session()?)?;
+        let shown: Arc<Mutex<Vec<u32>>> = Arc::default();
+        if let Ok(clicks) = service.receive_signal("ActionInvoked") {
+            let (shown, send) = (shown.clone(), send.clone());
+            // Ends with the connection.
+            let _ = std::thread::Builder::new().name("notify-clicks".into()).spawn(move || {
+                for click in clicks {
+                    let Ok((id, _)) = click.body().deserialize::<(u32, String)>() else { continue };
+                    // The signal arrives for every program's notifications.
+                    if shown.lock().unwrap().contains(&id) {
+                        let _ = send.try_send(TrayCommand::Show);
+                    }
                 }
-            }
-        });
+            });
+        }
+        Ok(Self { service, shown })
     }
-    for (title, body) in std::iter::once(first).chain(inbox) {
-        // The text may contain simple markup, so these have to be escaped.
-        let body = body.replace('&', "&amp;").replace('<', "&lt;");
+
+    fn show(&self, title: &str, body: &str) -> zbus::Result<()> {
         let hints: HashMap<&str, Value> = [("desktop-entry", Value::from("vitals"))].into();
         let actions = ["default", "Open Vitals"];
         let note = ("Vitals", 0u32, "vitals", title, body, &actions[..], hints, -1i32);
-        if let Ok(id) = service.call::<_, _, u32>("Notify", &note) {
-            let mut shown = shown.lock().unwrap();
-            shown.push(id);
-            if shown.len() > 32 {
-                shown.remove(0);
+        let id = self.service.call::<_, _, u32>("Notify", &note)?;
+        let mut shown = self.shown.lock().unwrap();
+        shown.push(id);
+        if shown.len() > 32 {
+            shown.remove(0);
+        }
+        Ok(())
+    }
+}
+
+/// Shows notifications as they come. Clicking one opens the window.
+fn notify_loop(inbox: mpsc::Receiver<(String, String)>, send: async_channel::Sender<TrayCommand>) {
+    // Connects with the first notification, so without alerts there is no cost.
+    let mut notifier: Option<Notifier> = None;
+    for (title, body) in inbox {
+        // The text may contain simple markup, so these have to be escaped.
+        let body = body.replace('&', "&amp;").replace('<', "&lt;");
+        // The connection may have broken since the last time, which only shows when it is used.
+        for _ in 0..2 {
+            if notifier.is_none() {
+                notifier = Notifier::connect(&send).ok();
+            }
+            let Some(n) = &notifier else { break };
+            match n.show(&title, &body) {
+                Err(zbus::Error::InputOutput(_)) => notifier = None,
+                // Any other answer means that the connection works.
+                _ => break,
             }
         }
     }

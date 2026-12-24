@@ -22,6 +22,7 @@ struct Shared {
     paused: bool,
     compact: bool,
     notes: Vec<(String, String)>,
+    visible: bool,
 }
 
 struct TrayIcon {
@@ -32,6 +33,9 @@ struct TrayIcon {
 const ON_ICON: u32 = WM_APP + 1;
 const ON_UPDATE: u32 = WM_APP + 2;
 const ON_SHOW: u32 = WM_APP + 3;
+/// For trying again to add the icon.
+const RETRY: usize = 1;
+const RETRY_MS: u32 = 2000;
 
 struct Local {
     shared: Arc<Mutex<Shared>>,
@@ -86,7 +90,7 @@ impl TrayIcon {
 
 impl Tray for TrayIcon {
     fn visible(&self) -> bool {
-        true
+        self.shared.lock().unwrap().visible
     }
 
     fn notify(&self, title: &str, body: &str) {
@@ -185,6 +189,8 @@ fn put(field: &mut [u16], text: &str) {
     field[n..].fill(0);
 }
 
+/// Right after signing in, Explorer may not be ready for icons, or too busy to answer in time. Then
+/// it is tried again until it works.
 unsafe fn add_icon(h: HWND) {
     let mut d = data(h);
     d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
@@ -197,9 +203,22 @@ unsafe fn add_icon(h: HWND) {
         }
     });
     d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    let visible = unsafe {
+        // After a late answer the icon is there already, and only changing it works.
+        let there = [NIM_ADD, NIM_MODIFY].into_iter().any(|m| Shell_NotifyIconW(m, &d).as_bool());
+        there && Shell_NotifyIconW(NIM_SETVERSION, &d).as_bool()
+    };
+    LOCAL.with_borrow(|l| {
+        if let Some(l) = l {
+            l.shared.lock().unwrap().visible = visible;
+        }
+    });
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &d);
-        let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+        if visible {
+            let _ = KillTimer(Some(h), RETRY);
+        } else {
+            SetTimer(Some(h), RETRY, RETRY_MS, None);
+        }
     }
 }
 
@@ -271,6 +290,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         match msg {
             ON_UPDATE => apply_updates(h),
             ON_SHOW => send(Command::Show),
+            WM_TIMER if w.0 == RETRY => add_icon(h),
             ON_ICON => match l.0 as u32 & 0xffff {
                 NIN_SELECT | NIN_BALLOONUSERCLICK => send(Command::Show),
                 WM_CONTEXTMENU => {

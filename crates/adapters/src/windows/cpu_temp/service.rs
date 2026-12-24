@@ -49,28 +49,31 @@ extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 }
 
 extern "system" fn on_control(control: u32) {
-    if matches!(control, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN) {
-        if let Some(s) = STOP.get() {
-            let _ = s.lock().unwrap().send(());
-        }
+    if matches!(control, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN)
+        && let Some(s) = STOP.get()
+    {
+        let _ = s.lock().unwrap().send(());
     }
 }
 
 fn serve(stop: &Receiver<()>) {
     let Some(kind) = processor::kind() else { return };
-    let turn = Turn::new();
-    let (mut writer, mut processor) = (None, None);
+    let (mut turn, mut writer, mut processor) = (None, None, None);
     let mut wait = Duration::ZERO;
     while stop.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
         wait = Duration::from_secs(1);
+        if turn.is_none() {
+            turn = Turn::new();
+        }
         if writer.is_none() {
             writer = Writer::new(NAME);
         }
         if processor.is_none() {
             processor = Processor::open(kind);
         }
-        let (Some(w), Some(p)) = (&writer, &processor) else {
-            // The driver may start later, or be being updated.
+        let (Some(turn), Some(w), Some(p)) = (&turn, &writer, &processor) else {
+            // The driver may start later, or be being updated. And another program may have made the
+            // lock with rules that keep us out, until it ends.
             wait = Duration::from_secs(5);
             continue;
         };
@@ -85,34 +88,31 @@ fn serve(stop: &Receiver<()>) {
 
 /// Monitoring programs agreed on this name for taking turns, since a question to a Ryzen takes two
 /// steps and another one in between would mix up the answers.
-struct Turn(Option<HANDLE>);
+struct Turn(HANDLE);
 
 impl Turn {
-    fn new() -> Self {
+    fn new() -> Option<Self> {
         // Open to everyone, as the other programs need it too.
         let handle = with_rules("D:(A;;GA;;;WD)", |rules| unsafe {
             CreateMutexW(Some(rules), false, w!(r"Global\Access_PCI")).ok()
         });
-        Self(handle.flatten())
+        handle.flatten().map(Self)
     }
 
     /// `None` when it was someone else's turn for too long.
     fn take<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
-        let handle = self.0?;
-        let got = unsafe { WaitForSingleObject(handle, 100) };
+        let got = unsafe { WaitForSingleObject(self.0, 100) };
         if got != WAIT_OBJECT_0 && got != WAIT_ABANDONED {
             return None;
         }
         let out = f();
-        let _ = unsafe { ReleaseMutex(handle) };
+        let _ = unsafe { ReleaseMutex(self.0) };
         Some(out)
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some(h) = self.0 {
-            let _ = unsafe { CloseHandle(h) };
-        }
+        let _ = unsafe { CloseHandle(self.0) };
     }
 }
