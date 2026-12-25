@@ -245,18 +245,24 @@ impl App {
         }
     }
 
+    /// Keeps what was found, unless nothing was typed.
+    fn stop_typing(&mut self) {
+        self.typing = false;
+        self.session.find.take_if(|f| f.trim().is_empty());
+    }
+
     /// Handles a key while the name of a program is being typed, unless it is one for the list.
     fn find_key(&mut self, key: KeyCode) -> bool {
+        // Something else has taken the place of the list.
+        if self.tab != Tab::Processes || self.detail.is_some() {
+            self.stop_typing();
+            return false;
+        }
         let Some(text) = &mut self.session.find else { return false };
         match key {
             KeyCode::Esc => (self.session.find, self.typing) = (None, false),
-            KeyCode::Enter | KeyCode::Tab => {
-                // What was found stays, and letters are shortcuts again.
-                if text.trim().is_empty() {
-                    self.session.find = None;
-                }
-                self.typing = false;
-            }
+            // What was found stays, and letters are shortcuts again.
+            KeyCode::Enter | KeyCode::Tab => self.stop_typing(),
             KeyCode::Backspace => _ = text.pop(),
             KeyCode::Char(c) if text.chars().count() < 40 => text.push(c),
             KeyCode::Char(_) => {}

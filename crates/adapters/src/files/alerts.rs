@@ -3,7 +3,7 @@
 use super::recorder::Recorder;
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use vitals_core::alerts::{Alert, KEEP, PastAlert};
 use vitals_core::ports::AlertLog;
@@ -58,8 +58,18 @@ impl AlertLog for AlertFile {
             return Ok(());
         }
         std::fs::create_dir_all(&self.dir)?;
-        let mut file = OpenOptions::new().create(true).append(true).open(self.file())?;
-        file.write_all(to_line(alert).as_bytes())
+        let mut file = OpenOptions::new().create(true).read(true).append(true).open(self.file())?;
+        let mut line = to_line(alert);
+        // A crash or a full drive may have cut off the last line. This one must not join it.
+        let mut last = *b"\n";
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+        }
+        if last != *b"\n" {
+            line.insert(0, '\n');
+        }
+        file.write_all(line.as_bytes())
     }
 }
 
@@ -106,7 +116,7 @@ mod tests {
         all.push(alert(6, None, None));
         first.append(&all[0]).unwrap();
         let mut file = OpenOptions::new().append(true).open(first.file()).unwrap();
-        file.write_all(b"{\"t\":1}\n\xff\n\n").unwrap();
+        file.write_all(b"{\"t\":1}\n\xff\n\n{\"t\":1,\"tit").unwrap();
         all[1..].iter().for_each(|a| first.append(a).unwrap());
         // The second copy sees the same, and must not write it again.
         let second = log(&d);

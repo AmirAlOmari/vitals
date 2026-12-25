@@ -89,6 +89,8 @@ pub struct Timeline {
     window: Window,
     /// Whether that is a time the user picked, instead of the latest.
     zoomed: bool,
+    /// Whether the live readings were on screen before that.
+    was_live: bool,
     /// The numbers beyond the main ones, with their live readings.
     more: Vec<(Metric, Ring)>,
     /// Those with a reading right now.
@@ -182,6 +184,7 @@ impl Timeline {
             store: Store::new(log, now() as u32, &ranges),
             window: Window { from: 0, slot_s: 1, slots: SLOTS, grain: Grain::Fine },
             zoomed: false,
+            was_live: false,
             more: Vec::new(),
             present: Vec::new(),
             picked: HashMap::new(),
@@ -359,6 +362,7 @@ impl Timeline {
     pub fn set_range(&mut self, range: Range) {
         self.range = range;
         self.zoomed = false;
+        self.was_live = false;
         self.store.unzoom();
         self.follow();
     }
@@ -385,7 +389,7 @@ impl Timeline {
 
     /// Back to the latest readings.
     pub fn unzoom(&mut self) {
-        self.set_range(self.range);
+        self.set_range(if self.was_live { Range::Live } else { self.range });
     }
 
     /// Shows only the time between two points, given in slots from the right edge.
@@ -420,6 +424,7 @@ impl Timeline {
     pub fn look_at(&mut self, t: f64) {
         if !self.can_zoom() {
             self.range = Range::Hour;
+            self.was_live = true;
         }
         self.show_time(t - 1800.0, t + 1800.0);
     }

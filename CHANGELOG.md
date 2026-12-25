@@ -3,9 +3,10 @@
 What changed for people who use Vitals, newest first. The last part of a version counts the commits, so numbers
 are skipped between releases. All downloads are on the [releases page](https://github.com/AmirAlOmari/vitals/releases).
 
-<!-- The first section becomes the text of the next release. Afterwards, replace "Next" by the number and date. -->
+<!-- The first section becomes the text of the next release. The last part of its number is what
+     `git rev-list --count HEAD` says once everything is committed. -->
 
-## Next
+## 0.1.41 (2026-12-25)
 
 - **Past alerts**: a list of the latest 300, with marks on the charts. Click one, or press Enter in the terminal, to see the charts at that moment. `A` opens the list.
 - **Reads and writes of each program**: a new I/O column in the process list. `I` sorts by it.

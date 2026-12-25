@@ -480,6 +480,17 @@ fn finds_programs() {
     type_in(&mut app, "f");
     press(&mut app, KeyCode::Enter);
     assert!(app.session.find.is_none(), "nothing to look for");
+
+    // The programs of a moment take the place of the list, and then keys mean what they always do.
+    type_in(&mut app, "fquite");
+    press(&mut app, KeyCode::Left);
+    assert!(app.detail.is_some());
+    type_in(&mut app, "m");
+    assert!(app.session.find.as_deref() == Some("quite") && app.detail.is_none());
+    type_in(&mut app, "f");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.session.find.is_some() && app.detail.is_none(), "only closes the moment");
 }
 
 #[test]

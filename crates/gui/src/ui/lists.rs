@@ -49,18 +49,28 @@ impl Vitals {
         cx.notify();
     }
 
+    /// Keeps what was found, unless nothing was typed.
+    fn stop_typing(&mut self) {
+        self.typing = false;
+        self.session.find.take_if(|f| f.trim().is_empty());
+    }
+
     /// Handles a key while a name is being typed. Returns `false` when none is.
     pub(super) fn find_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
         // The settings are in front of it.
         if !self.typing || self.settings_open {
             return false;
         }
+        // The programs of a moment have taken its place.
+        if self.detail.is_some() {
+            self.stop_typing();
+            return false;
+        }
         let Some(text) = &mut self.session.find else { return false };
         match key.key.as_str() {
             "escape" => self.end_find(cx),
             // What was found stays, and letters are shortcuts again.
-            "enter" | "tab" if text.trim().is_empty() => self.end_find(cx),
-            "enter" | "tab" => self.typing = false,
+            "enter" | "tab" => self.stop_typing(),
             "backspace" => _ = text.pop(),
             _ => {
                 let typed = key.key_char.as_deref().unwrap_or_default();

@@ -266,8 +266,9 @@ impl Session {
         self.charts.look_at(alert.at);
         let chart = alert.alert.chart?;
         match &alert.alert.key {
-            Some(key) => self.charts.show(chart, key),
-            None => self.charts.reset(chart),
+            Some(key) if self.charts.has(key) => self.charts.show(chart, key),
+            // Better the usual lines than a number that has nothing to do with it.
+            _ => self.charts.reset(chart),
         }
         let back = self.charts.back_of(alert.at, self.interval())?;
         self.charts.explain(chart, back)
@@ -572,6 +573,12 @@ mod tests {
         assert!(s.charts.zoomed() && s.charts.range != Range::Live);
         assert_eq!(s.charts.picked(Chart::Disk).map(|m| m.key.as_str()), Some("temp/SSD"));
         assert_eq!(s.alerts_in(Chart::Disk).len(), 1, "it is on screen");
+
+        s.charts.unzoom();
+        assert_eq!(s.charts.range, Range::Live, "back to where it was");
+        let gone = PastAlert { at: past.at, alert: alert(Some(Chart::Disk), Some("temp/Gone")) };
+        s.look_at(&gone);
+        assert!(s.charts.picked(Chart::Disk).is_none(), "not the number from before");
 
         s.remember(&vec![alert(None, None); 2 * alerts::KEEP]);
         assert_eq!(s.past_alerts.len(), alerts::KEEP);
